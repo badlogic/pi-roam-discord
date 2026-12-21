@@ -2,7 +2,6 @@
 // ends to, the names its inputs are sent under, and how a thread's subagent is named.
 
 import {
-	arr,
 	bytes,
 	lit,
 	method,
@@ -17,7 +16,7 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-roam/v1";
-import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
 import type { ChannelId } from "./contract.ts";
 import { discordPlugin } from "./plugin.ts";
 
@@ -119,19 +118,11 @@ export type Command = (typeof COMMANDS)[number];
 /** The most attachments one batch downloads. */
 export const FILES_MAX = 20;
 
-/** An attachment to download into the session: its address, its name, and its key (the message and its position). */
-export const FileToSave = obj({ url: str({ max: 2000 }), name: str({ max: 300 }), key: str({ max: 200 }) });
-
-/** Where an attachment went: its path on the session's machine, or why it isn't there. */
-export const SavedFile = obj({ key: str({ max: 200 }), path: opt(str()), error: opt(str({ max: 500 })) });
-
-/** Where an attachment went (see `SavedFile`). */
-export type SavedFile = Static<typeof SavedFile>;
-
 /**
  * What the server asks of session `session`'s worker for its Discord channel, the server alone: `command` runs a
- * channel command on `conversation` (the main one when left out) and answers its reply's words; `save` downloads
- * attachments into the uploads folder of the machine `conversation` works on and answers where each went.
+ * channel command on `conversation` (the main one when left out) and answers its reply's words; `location` answers
+ * where `conversation` works (its own location, else its owner's, else the session's; `null`: nowhere), so the server
+ * writes a batch's attachments there through the machine's connection.
  */
 export const DiscordWorker = discordPlugin.remote("worker", {
 	version: 1,
@@ -140,10 +131,7 @@ export const DiscordWorker = discordPlugin.remote("worker", {
 	admission: obj({}),
 	methods: {
 		command: method(obj({ conversation: opt(ConversationKey), command: oneOf(...COMMANDS) }), obj({ text: str() })),
-		save: method(
-			obj({ conversation: opt(ConversationKey), files: arr(FileToSave, { max: FILES_MAX }) }),
-			arr(SavedFile),
-		),
+		location: method(obj({ conversation: opt(ConversationKey) }), union([Location, nul()])),
 	},
 });
 

@@ -21,6 +21,7 @@
 // The token is read from Secrets only to connect; the rows keep Secrets' token for it, never the value. Discord's
 // addresses are its own unless `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` name others (a test's stand-in).
 
+import { randomBytes } from "node:crypto";
 import {
 	bool,
 	type Ctx,
@@ -44,9 +45,11 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey, InputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeWorkspace, ServerRuntime, Things, WebSocket } from "@earendil-works/pi-roam/v1/server";
+import { MachineConnections, type MachineHost, reachMachine } from "@earendil-works/pi-roam/v1/server/environments";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { type BotChannel, BotId, type BotStatus, type ChannelId } from "./contract.ts";
+import { download, safeName } from "./discord/files.ts";
 import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
 import { batchLine, type DiscordMessage, type Inbound, inbound, later, snowflakeAt } from "./discord/inbound.ts";
 import { applicationOfToken, isSnowflake } from "./discord/invite.ts";
@@ -64,7 +67,6 @@ import {
 	FILES_MAX,
 	type RunEnded,
 	type RunReport,
-	type SavedFile,
 	threadAgent,
 	threadOfAgent,
 } from "./own.ts";
@@ -201,6 +203,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const channelRows = self.query(channels, query(Channels), CHANNELS_MAX);
 		const secrets = self.get(Secrets, {});
 		const runtime = self.registry(ServerRuntime);
+		const machines = self.registry(MachineConnections);
 		const statuses = self.writable<Readonly<Record<string, BotStatus>>>({});
 		const seen = self.writable<Readonly<Record<string, readonly KnownChannel[]>>>({});
 		/** Each running bot's application id: its token's, then the one Discord's READY names. */
@@ -641,22 +644,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				const row = await self.tx((tx) => tx.get(threads, { bot, thread: place.thread.id as ChannelId }), ctx);
 				conversation = row?.session === session ? row?.conversation : undefined;
 			}
-			let saved: readonly SavedFile[] = [];
-			try {
-				saved = await asServer(
-					async (root) =>
-						(await root.get(DiscordWorker, { session })).save(
-							{
-								...(conversation === undefined ? {} : { conversation }),
-								files: files.map(({ file, key }) => ({ url: file.url, name: file.filename, key })),
-							},
-							root,
-						),
-					ctx,
-				);
-			} catch (error) {
-				reportError("discord: downloading attachments", error, ctx);
-			}
+			const saved = await saveFiles(session, conversation, files, ctx);
 			const byKey = new Map(saved.map((each) => [each.key, each] as const));
 			return (message, line) => {
 				let named = line;
@@ -677,6 +665,63 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				}
 				return named;
 			};
+		};
+
+		/**
+		 * `files` downloaded by the server and written through the connection of the machine where `conversation` (the
+		 * main one when left out) of `session` works, into the session's folder of that machine's uploads folder: This
+		 * device, SSH, a sandbox alike (the machine never reaches Discord). Answers where each went, or why not (the
+		 * machine offline or refusing: its reason).
+		 */
+		const saveFiles = async (
+			session: SessionId,
+			conversation: ConversationKey | undefined,
+			files: readonly { readonly file: { readonly url: string; readonly filename: string }; readonly key: string }[],
+			ctx: Ctx<PiRoamPrincipal>,
+		): Promise<SavedFile[]> => {
+			const all = (error: string) => files.map(({ key }) => ({ key, error }));
+			let host: MachineHost | undefined;
+			try {
+				const location = await asServer(
+					async (root) =>
+						(await root.get(DiscordWorker, { session })).location(
+							conversation === undefined ? {} : { conversation },
+							root,
+						),
+					ctx,
+				);
+				if (location === null) return all("the session works on no machine");
+				host = await asServer(
+					async (root) =>
+						reachMachine(await root.get(Things, {}), machines.value, session, location.machine, root),
+					ctx,
+				);
+				if (host === undefined) return all(`machine ${location.machine} can't be reached from here`);
+			} catch (error) {
+				return all(`the session's machine can't be reached: ${messageOf(error)}`);
+			}
+			const env = host.env;
+			const folder = await env.joinPath([host.uploads, session], ctx);
+			if (!folder.ok) return all(`the uploads folder: ${folder.error.message}`);
+			const made = await env.createDir(folder.value, { recursive: true }, ctx);
+			if (!made.ok) return all(`the uploads folder: ${made.error.message}`);
+			const saved: SavedFile[] = [];
+			for (const { file, key } of files) {
+				try {
+					const bytes = await download(file.url, FILE_BYTES_MAX, ctx.abortSignal);
+					const path = await env.joinPath(
+						[folder.value, `${randomBytes(4).toString("hex")}-${safeName(file.filename)}`],
+						ctx,
+					);
+					if (!path.ok) throw path.error;
+					const written = await env.writeFile(path.value, bytes, ctx);
+					if (!written.ok) throw written.error;
+					saved.push({ key, path: path.value });
+				} catch (error) {
+					saved.push({ key, error: messageOf(error) });
+				}
+			}
+			return saved;
 		};
 
 		/** Posts `text` to channel `channel` of `run`'s bot, after what was posted there before. */
@@ -948,6 +993,14 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			},
 		};
 	});
+}
+
+/** Where an attachment went: its path on the session's machine, or why it isn't there. */
+type SavedFile = { readonly key: string; readonly path?: string; readonly error?: string };
+
+/** `error`'s words, at most 500 characters. */
+function messageOf(error: unknown): string {
+	return (error instanceof Error ? error.message : String(error)).slice(0, 500);
 }
 
 /** The key of bot `bot`'s channel `channel` in the bridge's memory. */
