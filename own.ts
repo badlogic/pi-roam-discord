@@ -1,7 +1,21 @@
 // What the Discord plugin's own facets share and nobody else uses: the relay a session's worker reports its runs'
 // ends to, the names its inputs are sent under, and how a thread's subagent is named.
 
-import { lit, method, nul, obj, opt, Server, SessionId, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import {
+	arr,
+	lit,
+	method,
+	nul,
+	obj,
+	oneOf,
+	opt,
+	Server,
+	Session,
+	SessionId,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import type { ChannelId } from "./contract.ts";
 import { discordPlugin } from "./plugin.ts";
@@ -74,4 +88,52 @@ export function threadOfAgent(name: string): ChannelId | undefined {
 	const id = name.slice(THREAD_AGENT.length);
 	// Cast: a thread's id, as `threadAgent` wrote it (a snowflake's digits).
 	return /^[0-9]+$/.test(id) ? (id as ChannelId) : undefined;
+}
+
+/** The channel commands: a mention of the bot whose remaining text is exactly one (any case, an optional leading `/`). */
+export const COMMANDS = ["stop", "status", "compact"] as const;
+
+/** A channel command (see `COMMANDS`). */
+export type Command = (typeof COMMANDS)[number];
+
+/** The largest attachment downloaded into a session; a larger one is given as its address. */
+export const FILE_BYTES_MAX = 25 * 1024 * 1024;
+
+/** The most attachments one batch downloads. */
+export const FILES_MAX = 20;
+
+/** An attachment to download into the session: its address, its name, and its key (the message and its position). */
+export const FileToSave = obj({ url: str({ max: 2000 }), name: str({ max: 300 }), key: str({ max: 200 }) });
+
+/** Where an attachment went: its path on the session's machine, or why it isn't there. */
+export const SavedFile = obj({ key: str({ max: 200 }), path: opt(str()), error: opt(str({ max: 500 })) });
+
+/** Where an attachment went (see `SavedFile`). */
+export type SavedFile = Static<typeof SavedFile>;
+
+/**
+ * What the server asks of session `session`'s worker for its Discord channel, the server alone: `command` runs a
+ * channel command on `conversation` (the main one when left out) and answers its reply's words; `save` downloads
+ * attachments into the uploads folder of the machine `conversation` works on and answers where each went.
+ */
+export const DiscordWorker = discordPlugin.remote("worker", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: ({ session }) => Session({ session }),
+	admission: obj({}),
+	methods: {
+		command: method(obj({ conversation: opt(ConversationKey), command: oneOf(...COMMANDS) }), obj({ text: str() })),
+		save: method(
+			obj({ conversation: opt(ConversationKey), files: arr(FileToSave, { max: FILES_MAX }) }),
+			arr(SavedFile),
+		),
+	},
+});
+
+/** The command `content` (a message mentioning the bot) is, if it is one: with `mentions` taken out, exactly one. */
+export function commandOf(content: string, mentions: readonly string[]): Command | undefined {
+	let rest = content;
+	for (const mention of mentions) rest = rest.replaceAll(mention, "");
+	const word = rest.trim().toLowerCase().replace(/^\//, "");
+	return COMMANDS.find((command) => command === word);
 }

@@ -7,7 +7,7 @@
 // One server per case: each case's world is its own.
 
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
@@ -195,7 +195,7 @@ afterEach(async () => {
 it("bridges a channel to a session of its own and a thread to a subagent of it", async () => {
 	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Hello from the channel."));
-	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
+	assert.deepEqual(contents(), [{ channel: GENERAL, content: "Hello from the channel." }]);
 	// The channel has its session now, shown on the bot.
 	const session = await asOwner(async (ctx) => {
 		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
@@ -209,7 +209,7 @@ it("bridges a channel to a session of its own and a thread to a subagent of it",
 	discord.message(THREAD, "Ann", "A thread question", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Hello from the thread."));
 	// The subagent's "ready" and the main agent's "ok" stay in Pi.
-	assert.deepEqual(discord.posted, [
+	assert.deepEqual(contents(), [
 		{ channel: GENERAL, content: "Hello from the channel." },
 		{ channel: THREAD, content: "Hello from the thread." },
 	]);
@@ -218,7 +218,7 @@ it("bridges a channel to a session of its own and a thread to a subagent of it",
 	// The thread's next message goes to its subagent at once: the main agent hears nothing of it.
 	discord.message(THREAD, "Bob", "And another", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Thread again."));
-	assert.deepEqual(discord.posted.at(-1), { channel: THREAD, content: "Thread again." });
+	assert.deepEqual(contents().at(-1), { channel: THREAD, content: "Thread again." });
 	assert.equal(discord.posted.length, 3);
 });
 
@@ -233,7 +233,7 @@ it("takes no message of a channel switched off, nor a bot's", async () => {
 	});
 	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
-	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
+	assert.deepEqual(contents(), [{ channel: GENERAL, content: "Hello from the channel." }]);
 	const channels = await asOwner(async (ctx) =>
 		until(
 			(await ctx.get(BotKind.contract, { workspace: pi, thing: bot })).channels!,
@@ -475,6 +475,40 @@ it("sends a second mention only what came after the first", async () => {
 		assert.equal(inputs[1]!.includes(old), false, `${old} in ${inputs[1]}`);
 });
 
+it("posts the answer as a reply to the mention", async () => {
+	const mention = discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	assert.equal(discord.posted[0]!.replyTo, mention);
+});
+
+it("answers the channel commands as replies, and keeps them out of the next batch", async () => {
+	// Before any session: nothing runs.
+	const stop = discord.message(GENERAL, "Ann", "stop", "mention");
+	await discord.until((posted) => posted.length > 0);
+	assert.deepEqual(discord.posted[0], { channel: GENERAL, content: "Nothing is running.", replyTo: stop });
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 1);
+	const status = discord.message(GENERAL, "Ann", "/STATUS", "mention");
+	await discord.until((posted) => posted.length > 2);
+	assert.match(discord.posted[2]!.content, /Working: no/);
+	assert.equal(discord.posted[2]!.replyTo, status);
+	discord.message(GENERAL, "Ann", "and now?", "mention");
+	await discord.until((posted) => posted.length > 3);
+	const inputs = await inputsOf(await generalSession());
+	assert.equal(inputs.length, 2);
+	assert.equal(inputs[1]!.includes("STATUS"), false, inputs[1]);
+});
+
+it("downloads a mention's attachments into the session's machine, their paths in the input", async () => {
+	const bytes = new TextEncoder().encode("hello from a file");
+	discord.message(GENERAL, "Ann", "look at this", "mention", [{ name: "notes.txt", bytes }]);
+	await discord.until((posted) => posted.length > 0);
+	const [input] = await inputsOf(await generalSession());
+	const path = /\[attachment: notes\.txt, saved at ([^\]]+)\]/.exec(input!)?.[1];
+	assert.ok(path, input);
+	assert.equal(await readFile(path, "utf8"), "hello from a file");
+});
+
 it("says Discord refused the token", async () => {
 	await asOwner(async (ctx) => {
 		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
@@ -507,4 +541,9 @@ function answers(view: ConversationView | null): string[] {
 		if (entry.kind !== "pi.assistant" || message?.role !== "assistant") return [];
 		return [message.content.map((part) => (part.type === "text" ? part.text : "")).join("")];
 	});
+}
+
+/** What was posted, by channel and words. */
+function contents(): { channel: string; content: string }[] {
+	return discord.posted.map(({ channel, content }) => ({ channel, content }));
 }

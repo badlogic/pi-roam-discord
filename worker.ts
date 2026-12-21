@@ -19,6 +19,7 @@ import {
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { serveChannelWorker } from "./channel-worker.ts";
 import { BRIDGE_NAME, type Bridge, DiscordRelay, type RunEnded, threadOfAgent } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
 
@@ -32,6 +33,7 @@ const RUN_PAGES_MAX = 50;
 const QUIET_FAILURES: ReadonlySet<string> = new Set(["aborted", "reset", "nothing_to_answer"]);
 
 export default defineFacet((host) => {
+	serveChannelWorker(host);
 	// The extension reads registries and holds the relay: a registry is read from an object's `self`.
 	contribute(host, discordPlugin.id("relay"), (self) => {
 		const session = self.registry(WorkerRuntime).value.session;

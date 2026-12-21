@@ -11,7 +11,7 @@ import { snowflakeAt } from "../discord/inbound.ts";
 export const FAKE_APPLICATION = "112233445566778899";
 
 /** A message the bridge posted: its channel and text. */
-export type Posted = { readonly channel: string; readonly content: string };
+export type Posted = { readonly channel: string; readonly content: string; readonly replyTo?: string };
 
 /** A channel as the stand-in knows it (the fields Discord sends). */
 export type FakeChannel = {
@@ -103,7 +103,13 @@ export class FakeDiscord {
 	}
 
 	/** A message by `author` in `channel`, as Discord sends it. */
-	message(channel: string, author: string, content: string, mention?: "mention"): string {
+	message(
+		channel: string,
+		author: string,
+		content: string,
+		mention?: "mention",
+		files: readonly { readonly name: string; readonly bytes: Uint8Array }[] = [],
+	): string {
 		const bot = { id: FAKE_APPLICATION, username: "pibot", global_name: "Pi Bot", bot: true };
 		const message = {
 			id: this.#nextId(),
@@ -117,12 +123,22 @@ export class FakeDiscord {
 				global_name: author,
 			},
 			mentions: mention === undefined ? [] : [bot],
-			attachments: [],
+			attachments: files.map((file) => {
+				this.#files.set(file.name, file.bytes);
+				return { filename: file.name, url: `${this.files}/${file.name}`, size: file.bytes.length };
+			}),
 		};
 		this.#keep(message);
 		this.dispatch("MESSAGE_CREATE", message);
 		return message.id;
 	}
+
+	/** Where its attachments are served. */
+	get files(): string {
+		return `http://127.0.0.1:${(this.#http.address() as AddressInfo).port}/files`;
+	}
+
+	readonly #files = new Map<string, Uint8Array>();
 
 	/** Each channel's messages as written, oldest first (what its history answers). */
 	readonly #history = new Map<string, { readonly id: string; readonly channel_id: string }[]>();
@@ -205,10 +221,18 @@ export class FakeDiscord {
 			response.writeHead(status, { "content-type": "application/json" });
 			response.end(JSON.stringify(value));
 		};
+		// Attachments are the CDN's: no token.
+		const url = new URL(request.url ?? "/", "http://fake");
+		if (url.pathname.startsWith("/files/")) {
+			const bytes = this.#files.get(decodeURIComponent(url.pathname.slice("/files/".length)));
+			if (bytes === undefined) return json(404, { message: "Unknown file" });
+			response.writeHead(200, { "content-length": String(bytes.length) });
+			response.end(bytes);
+			return;
+		}
 		const tokens = [this.#options.token, ...(this.#options.others ?? []).map((each) => each.token)];
 		if (!tokens.some((token) => request.headers.authorization === `Bot ${token}`))
 			return json(401, { message: "401: Unauthorized" });
-		const url = new URL(request.url ?? "/", "http://fake");
 		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(url.pathname);
 		if (match === null) return json(404, { message: "Unknown route" });
 		const [, channel, what] = match;
@@ -229,8 +253,12 @@ export class FakeDiscord {
 			return json(200, older.reverse().slice(0, limit));
 		}
 		if (what === "/messages" && request.method === "POST") {
-			const content = (body as { content: string }).content;
-			this.posted.push({ channel: channel!, content });
+			const { content, message_reference } = body as { content: string; message_reference?: { message_id: string } };
+			this.posted.push({
+				channel: channel!,
+				content,
+				...(message_reference === undefined ? {} : { replyTo: message_reference.message_id }),
+			});
 			// The bot's answer is a message of the channel too.
 			const id = this.#nextId();
 			this.#keep({

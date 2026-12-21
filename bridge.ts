@@ -57,8 +57,14 @@ import {
 	authorName,
 	BRIDGE_NAME,
 	type Bridge,
+	type Command,
+	commandOf,
+	DiscordWorker,
+	FILE_BYTES_MAX,
+	FILES_MAX,
 	type RunEnded,
 	type RunReport,
+	type SavedFile,
 	threadAgent,
 	threadOfAgent,
 } from "./own.ts";
@@ -314,15 +320,19 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			const mentioner = inbound({ ...message, author: { ...message.author, bot: false } }, (id) =>
 				run.link.nameOf(id),
 			);
-			if (mentioner === undefined || !botTurnAllowed(run, message)) return;
+			if (mentioner === undefined) return;
+			// A command runs at once, never behind a batch under way (a stop must reach the run).
+			const command = commandOf(message.content ?? "", botMentions(run));
+			if (command !== undefined) return runCommand(bot, run, place, message, command, ctx);
+			if (!botTurnAllowed(run, message)) return;
 			run.link.typing(message.channel_id);
 			// One at a time per channel: a second mention starts where the first one's batch ended.
 			await run.link.turn(channel.id, async () => {
 				const where = (place.kind === "channel" ? place.channel.id : place.thread.id) as ChannelId;
-				const input = await batchOf(bot, run, place, message, mentioner.author, ctx);
+				const session = await sessionFor(bot, channel, ctx);
+				const input = await batchOf(bot, run, place, message, mentioner.author, session, ctx);
 				// Before it is sent: a quick answer finds what it replies to.
 				run.mentions.set(where, message.id);
-				const session = await sessionFor(bot, channel, ctx);
 				if (place.kind === "thread") await toThread(bot, run, session, place, input, ctx);
 				else {
 					await send(session, undefined, fromDiscord(input), ctx);
@@ -330,6 +340,63 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				}
 				await self.tx(async (tx) => tx.put(cursors, { bot, channel: where, after: message.id }), ctx);
 			});
+		};
+
+		/** How the bot is mentioned in a message's text: its user (both forms) and its roles. */
+		const botMentions = (run: Running): string[] => [
+			`<@${run.link.botId}>`,
+			`<@!${run.link.botId}>`,
+			...[...run.link.botRoles].map((role) => `<@&${role}>`),
+		];
+
+		/** Whether `message` is a channel command (a mention of the bot whose remaining text is one). */
+		const isCommand = (run: Running, message: DiscordMessage): boolean =>
+			run.link.mentionsBot(message) && commandOf(message.content ?? "", botMentions(run)) !== undefined;
+
+		/**
+		 * Channel command `command` of `message` in `place`: run on the channel session's main conversation, or the thread's
+		 * subagent, its words posted as the reply.
+		 */
+		const runCommand = async (
+			bot: BotId,
+			run: Running,
+			place: Place,
+			message: DiscordMessage,
+			command: Command,
+			ctx: Ctx<PiRoamPrincipal>,
+		): Promise<void> => {
+			const channel = place.kind === "channel" ? place.channel : place.parent;
+			const where = place.kind === "channel" ? place.channel.id : place.thread.id;
+			const session = byChannel.get(channelKey(bot, channel.id))?.session;
+			let text: string;
+			try {
+				let conversation: ConversationKey | undefined;
+				if (place.kind === "thread") {
+					const row = await self.tx((tx) => tx.get(threads, { bot, thread: place.thread.id as ChannelId }), ctx);
+					conversation = row?.session === session ? row?.conversation : undefined;
+				}
+				if (session === undefined || (place.kind === "thread" && conversation === undefined))
+					text = command === "stop" ? "Nothing is running." : "Nobody answers here yet: mention the bot to start.";
+				else {
+					({ text } = await asServer(
+						async (root) =>
+							(await root.get(DiscordWorker, { session })).command(
+								{ ...(conversation === undefined ? {} : { conversation }), command },
+								root,
+							),
+						ctx,
+					));
+					if (command === "stop") {
+						run.link.stopTyping(where);
+						run.mentions.delete(where);
+					}
+				}
+			} catch (error) {
+				text = `Could not reach Pi: ${error instanceof Error ? error.message : String(error)}`;
+			}
+			await run.link.rest
+				.post(where, text, message.id)
+				.catch(async (error: unknown) => reportError(`discord: a command's reply in ${where}`, error, await live));
 		};
 
 		/**
@@ -369,6 +436,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			place: Place,
 			mention: DiscordMessage,
 			author: string,
+			session: SessionId,
 			ctx: Ctx<PiRoamPrincipal>,
 		): Promise<Inbound> => {
 			const where = place.kind === "channel" ? place.channel : place.thread;
@@ -389,14 +457,16 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				if (fresh.length < page.length || page.length < 100) break;
 				before = page.at(-1)!.id;
 			}
-			const kept = earlier.slice(0, most).reverse();
+			// Commands are never in a batch; nor are the bot's own messages.
+			const kept = [...earlier.slice(0, most).reverse(), mention].filter(
+				(each) => each.author?.id !== run.link.botId && (each === mention || !isCommand(run, each)),
+			);
+			const saved = await attachmentsOf(bot, place, kept, session, ctx);
 			const names = (id: string) => run.link.nameOf(id);
-			const lines = [...kept, mention]
-				.filter((each) => each.author?.id !== run.link.botId)
-				.flatMap((each) => {
-					const line = batchLine(each, names, run.link.botId, run.link.botRoles);
-					return line === undefined ? [] : [line];
-				});
+			const lines = kept.flatMap((each) => {
+				const line = batchLine(each, names, run.link.botId, run.link.botRoles);
+				return line === undefined ? [] : [saved(each, line)];
+			});
 			const server = place.kind === "channel" ? place.channel.guild : place.parent.guild;
 			const name =
 				(place.kind === "channel"
@@ -452,6 +522,68 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				},
 				ctx,
 			);
+		};
+
+		/**
+		 * The attachments of `messages` (at most `FILES_MAX`, each at most `FILE_BYTES_MAX`) downloaded into the session's
+		 * machine, where its thread's subagent (if known) or main conversation works; answers how a message's line names
+		 * them: its saved ones by their paths, the rest by their addresses as they were.
+		 */
+		const attachmentsOf = async (
+			bot: BotId,
+			place: Place,
+			messages: readonly DiscordMessage[],
+			session: SessionId,
+			ctx: Ctx<PiRoamPrincipal>,
+		): Promise<(message: DiscordMessage, line: string) => string> => {
+			const files = messages
+				.flatMap((message) =>
+					(message.attachments ?? []).map((file, at) => ({ message, file, key: `${message.id}:${at}` })),
+				)
+				.filter(({ file }) => (file.size ?? 0) <= FILE_BYTES_MAX)
+				.slice(-FILES_MAX);
+			if (files.length === 0) return (_message, line) => line;
+			let conversation: ConversationKey | undefined;
+			if (place.kind === "thread") {
+				const row = await self.tx((tx) => tx.get(threads, { bot, thread: place.thread.id as ChannelId }), ctx);
+				conversation = row?.session === session ? row?.conversation : undefined;
+			}
+			let saved: readonly SavedFile[] = [];
+			try {
+				saved = await asServer(
+					async (root) =>
+						(await root.get(DiscordWorker, { session })).save(
+							{
+								...(conversation === undefined ? {} : { conversation }),
+								files: files.map(({ file, key }) => ({ url: file.url, name: file.filename, key })),
+							},
+							root,
+						),
+					ctx,
+				);
+			} catch (error) {
+				reportError("discord: downloading attachments", error, ctx);
+			}
+			const byKey = new Map(saved.map((each) => [each.key, each] as const));
+			return (message, line) => {
+				let named = line;
+				for (const [at, file] of (message.attachments ?? []).entries()) {
+					const done = byKey.get(`${message.id}:${at}`);
+					if (done?.error !== undefined)
+						named = named.replace(
+							`[attachment: ${file.filename} ${file.url}]`,
+							`[attachment: ${file.filename} ${file.url} (not downloaded: ${done.error})]`,
+						);
+					const path = done?.path;
+					if (path === undefined) continue;
+					const image = /\.(png|jpe?g|gif|webp)$/i.test(file.filename) ? "; an image: read it to see it" : "";
+					named = named.replace(
+						`[attachment: ${file.filename} ${file.url}]`,
+						`[attachment: ${file.filename}, saved at ${path}${image}]`,
+					);
+				}
+				return named;
+			};
 		};
 
 		/** Posts `text` to channel `channel` of `run`'s bot, after what was posted there before. */
