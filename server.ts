@@ -1,22 +1,76 @@
-// The counter kind on the server: its count, a value per counter that the base stores, versions and retires with the
-// counter, and what a counter is for one caller (the things layer admits; nothing here checks a caller).
-import { defineFacet, int } from "@earendil-works/pi-roam/v1";
-import { thingServer } from "@earendil-works/pi-roam/v1/server";
-import { CounterKind } from "./contract.ts";
-import { discordPlugin } from "./plugin.ts";
+// The Discord plugin on the server: the bridge (`bridge.ts`), the relay each bridged session's worker reports to, and
+// the bot kind, whose state and methods are its bot's slice of the bridge (the things layer admits; nothing here
+// checks a caller).
 
-/** A counter's count: 0 until first incremented. */
-const Count = discordPlugin.thingValue(CounterKind, "count", { version: 1, schema: int(), empty: 0 });
+import {
+	type Admission,
+	allow,
+	constant,
+	defineFacet,
+	deny,
+	type PiRoamPrincipal,
+	type SessionId,
+} from "@earendil-works/pi-roam/v1";
+import { thingServer } from "@earendil-works/pi-roam/v1/server";
+import { serveBridge } from "./bridge.ts";
+import { BotKind } from "./contract.ts";
+import { type BotView, DiscordBridge } from "./own.server.ts";
+import { DiscordRelay } from "./own.ts";
+
+/** What a bot shows before the bridge has its row (a make under way). */
+const NONE: BotView = { status: { kind: "no-token" }, token: false, enabled: true, channels: [] };
+
+const OWN_WORKER: Admission<Record<string, never>> = allow({});
+const NOT_OWN: Admission<never> = deny("discord: a session's own worker only");
 
 export default defineFacet((host) => {
-	thingServer(host, CounterKind, {
-		values: [Count],
-		implement: ({ thing, self }) => {
-			const count = Count.at(self, thing);
+	serveBridge(host);
+	host.serve(
+		DiscordRelay,
+		({ session }, _principal, _admitted, self) => {
+			const bridge = self.get(DiscordBridge, {});
 			return {
-				count: () => count.value,
-				increment: (ctx) => count.update((n) => n + 1, ctx),
+				bridge: self.derive([bridge.sessions], ([sessions]) => sessions[session] ?? null),
+				ended: async (report, ctx) => {
+					await bridge.ended({ session, report }, ctx);
+					return null;
+				},
 			};
+		},
+		{
+			admit: ({ session }: { readonly session: SessionId }, principal: PiRoamPrincipal) =>
+				constant(principal.kind === "worker" && principal.session === session ? OWN_WORKER : NOT_OWN),
+		},
+	);
+	thingServer(host, BotKind, {
+		implement: ({ thing, self }) => {
+			const bridge = self.get(DiscordBridge, {});
+			// One slice for every member a caller is given, declared by whichever builder runs first.
+			let view: ReturnType<typeof slice> | undefined;
+			const slice = () => self.derive([bridge.bots], ([bots]) => bots[thing] ?? NONE);
+			const own = () => {
+				view ??= slice();
+				return view;
+			};
+			return {
+				status: () => self.derive([own()], ([now]) => now.status),
+				token: () => self.derive([own()], ([now]) => now.token),
+				enabled: () => self.derive([own()], ([now]) => now.enabled),
+				channels: () => self.derive([own()], ([now]) => now.channels),
+				setToken: ({ token }, ctx) => bridge.setToken({ bot: thing, token }, ctx),
+				removeToken: (_args, ctx) => bridge.removeToken({ bot: thing }, ctx),
+				setEnabled: ({ enabled }, ctx) => bridge.setEnabled({ bot: thing, enabled }, ctx),
+				switchChannel: ({ channel, on }, ctx) => bridge.switchChannel({ bot: thing, channel, on }, ctx),
+			};
+		},
+		/** The bot's row, before the commit that makes it: its sessions go where it was made, for its maker. */
+		making: async ({ thing, workspace, by }, ctx) => {
+			const owner = by.kind === "person" ? { owner: by.person } : {};
+			await (await ctx.get(DiscordBridge, {})).made({ bot: thing, workspace, ...owner }, ctx);
+		},
+		/** Its rows go with it (its token's secret goes with the thing); safe to repeat. */
+		deleted: async (thing, ctx) => {
+			await (await ctx.get(DiscordBridge, {})).clear({ bot: thing }, ctx);
 		},
 	});
 });

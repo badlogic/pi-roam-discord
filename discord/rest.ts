@@ -1,0 +1,100 @@
+// One bot's calls to Discord's HTTP API (v10): post a message (split into Discord's 2000 characters, pinging nobody),
+// show "typing…", read a channel. A rate limit (429) waits as long as Discord says and tries again; a server error
+// tries again after a pause; anything else is refused with Discord's words. Nothing of Pi Roam's: `fetch` and the
+// pause are handed in, so a test drives it with fakes.
+
+import { chunks, MESSAGE_MAX } from "./chunks.ts";
+
+/** Discord's API address. */
+export const API_URL = "https://discord.com/api/v10";
+
+/** What a REST client is made with. */
+export type RestOptions = {
+	readonly token: string;
+	/** The API's address (`API_URL`). */
+	readonly url: string;
+	readonly fetch: typeof fetch;
+	readonly sleep: (ms: number) => Promise<void>;
+};
+
+/** A channel as Discord answers it (the fields the bridge reads). */
+export type DiscordChannel = {
+	readonly id: string;
+	readonly type: number;
+	readonly name?: string | null;
+	readonly guild_id?: string;
+	readonly parent_id?: string | null;
+};
+
+/** A refusal from Discord: its HTTP status and words. */
+export class DiscordError extends Error {
+	readonly status: number;
+
+	constructor(status: number, message: string) {
+		super(`discord: ${status} ${message}`);
+		this.status = status;
+	}
+}
+
+/** How often a call is tried at most (rate limits and server errors). */
+const TRIES = 5;
+
+/** One bot's REST client (see the file's head). */
+export class Rest {
+	readonly #options: RestOptions;
+
+	constructor(options: RestOptions) {
+		this.#options = options;
+	}
+
+	/** Posts `text` to channel `channel` as one message per chunk, in order; answers the messages' ids. */
+	async post(channel: string, text: string): Promise<string[]> {
+		const ids: string[] = [];
+		for (const content of chunks(text, MESSAGE_MAX)) {
+			const answer = (await this.#call("POST", `/channels/${channel}/messages`, {
+				content,
+				// The agent's words never ping anyone: no @everyone, no role, no user.
+				allowed_mentions: { parse: [] },
+			})) as { id?: string };
+			if (answer.id !== undefined) ids.push(answer.id);
+		}
+		return ids;
+	}
+
+	/** Shows "typing…" in channel `channel` (for about 10 s). */
+	async typing(channel: string): Promise<void> {
+		await this.#call("POST", `/channels/${channel}/typing`, undefined);
+	}
+
+	/** Channel `channel` as Discord answers it. */
+	async channel(channel: string): Promise<DiscordChannel> {
+		return (await this.#call("GET", `/channels/${channel}`, undefined)) as DiscordChannel;
+	}
+
+	async #call(method: string, path: string, body: unknown): Promise<unknown> {
+		for (let attempt = 1; ; attempt++) {
+			const response = await this.#options.fetch(`${this.#options.url}${path}`, {
+				method,
+				headers: {
+					authorization: `Bot ${this.#options.token}`,
+					...(body === undefined ? {} : { "content-type": "application/json" }),
+					"user-agent": "DiscordBot (https://github.com/badlogic/pi-roam-discord, 0.1.0)",
+				},
+				...(body === undefined ? {} : { body: JSON.stringify(body) }),
+			});
+			if (response.status === 204) return {};
+			// Trust boundary: Discord's JSON, read for the fields named.
+			const answer = (await response.json().catch(() => ({}))) as { message?: string; retry_after?: number };
+			if (response.ok) return answer;
+			if (attempt < TRIES && response.status === 429) {
+				await this.#options.sleep(Math.ceil((answer.retry_after ?? 1) * 1000));
+				continue;
+			}
+			if (attempt < TRIES && response.status >= 500) {
+				await this.#options.sleep(1000 * attempt);
+				continue;
+			}
+			throw new DiscordError(response.status, answer.message ?? response.statusText);
+		}
+	}
+}

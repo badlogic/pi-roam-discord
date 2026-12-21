@@ -1,0 +1,598 @@
+// The bridge on the server (`DiscordBridge`, one per Pi): the bots' rows, one live link to Discord per bot switched on
+// with a token, and the way of each message.
+//
+// - A message in a channel switched on goes to that channel's session (made in the bot's workspace for the bot's maker
+//   at the channel's first message, made anew when it was archived or removed) as the plugin's input, authored by the
+//   writer's name; its main agent's answers come back through the session's worker (`DiscordRelay`) and are posted.
+// - A message in a thread of such a channel goes to the thread's subagent of that session. Server code can't start a
+//   subagent (the subagent tools are the agents' own), so at a thread's first message the bridge asks the main agent,
+//   as "Discord bridge", to spawn one named `discord-<thread>` (or wake it, when one of that name is there already).
+//   Its first answer (a "ready") names its conversation: the bridge keeps it on the thread's row, posts nothing of it,
+//   and sends the thread's messages queued meanwhile. A request with no answer within `SETUP_RETRY_MS` is asked again
+//   at the thread's next message.
+// - Work for one channel and its threads is taken one at a time, so a channel's first messages make one session and
+//   reach it in order.
+//
+// The token is read from Secrets only to connect; the rows keep Secrets' token for it, never the value.
+
+import {
+	bool,
+	type Ctx,
+	type EpochMs,
+	epochNow,
+	eq,
+	type FacetHost,
+	invalid,
+	opt,
+	PersonId,
+	type PiRoamPrincipal,
+	query,
+	reportError,
+	reportWarning,
+	type SessionId,
+	SessionId as SessionIdSchema,
+	sessionOf,
+	str,
+	WorkspaceId,
+} from "@earendil-works/pi-roam/v1";
+import type { ConversationKey, InputAuthor } from "@earendil-works/pi-roam/v1/harness";
+import { makeWorkspace, ServerRuntime, Things, WebSocket } from "@earendil-works/pi-roam/v1/server";
+import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
+import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { type BotChannel, BotId, type BotStatus, ChannelId } from "./contract.ts";
+import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
+import { type DiscordMessage, type Inbound, inbound } from "./discord/inbound.ts";
+import { type KnownChannel, Link, type Place } from "./discord/link.ts";
+import { API_URL } from "./discord/rest.ts";
+import { type BotView, DiscordBridge } from "./own.server.ts";
+import {
+	authorName,
+	BRIDGE_NAME,
+	type Bridge,
+	type RunEnded,
+	type RunReport,
+	threadAgent,
+	threadOfAgent,
+} from "./own.ts";
+import { discordPlugin } from "./plugin.ts";
+
+/** How many bots the bridge reads at most (one Pi has a few). */
+const BOTS_MAX = 500;
+
+/** How many channel rows the bridge reads at most (one per channel switched on or off once). */
+const CHANNELS_MAX = 10_000;
+
+/** How long a request to start a thread's subagent waits for its answer before the thread's next message asks again. */
+const SETUP_RETRY_MS = 3 * 60_000;
+
+/** A conversation's key as a column (the schema's pattern is the arguments'). */
+const ConversationColumn = str<ConversationKey>();
+
+/** One row per bot: where its sessions are made and for whom, its token in Secrets (`""`: none), its switch. */
+const Bots = discordPlugin.table("bots", {
+	version: 1,
+	columns: { bot: BotId, workspace: WorkspaceId, owner: opt(PersonId), token: str(), enabled: bool() },
+	key: ["bot"],
+});
+
+/** One row per channel of a bot switched on (or on once): whether it is on, and its session once made. */
+const Channels = discordPlugin.table("channels", {
+	version: 1,
+	columns: { bot: BotId, channel: ChannelId, on: bool(), session: opt(SessionIdSchema) },
+	key: ["bot", "channel"],
+});
+
+/**
+ * One row per thread a bot bridged: its channel, the session its subagent is of, and that subagent's conversation once
+ * its first answer named it.
+ */
+const Threads = discordPlugin.table("threads", {
+	version: 1,
+	columns: {
+		bot: BotId,
+		thread: ChannelId,
+		channel: ChannelId,
+		session: SessionIdSchema,
+		conversation: opt(ConversationColumn),
+	},
+	key: ["bot", "thread"],
+});
+
+/** A channel row as the bridge keeps it in memory. */
+type ChannelRow = {
+	readonly bot: BotId;
+	readonly channel: ChannelId;
+	readonly on: boolean;
+	readonly session?: SessionId;
+};
+
+/** A bot's live link and what the bridge keeps beside it, in memory. */
+type Running = {
+	readonly link: Link;
+	/** The Secrets token it connected with: another one connects anew. */
+	readonly secret: string;
+	/** The threads whose subagent was asked for, and when. */
+	readonly awaiting: Map<ChannelId, EpochMs>;
+	/** The messages of each such thread waiting for its subagent. */
+	readonly pending: Map<ChannelId, Inbound[]>;
+};
+
+const OFF: BotStatus = { kind: "off" };
+const NO_TOKEN: BotStatus = { kind: "no-token" };
+const CONNECTING: BotStatus = { kind: "connecting", detail: "" };
+
+/** Serves `DiscordBridge` on `host`. */
+export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
+	host.serve(DiscordBridge, (_params, self) => {
+		const bots = self.table(Bots);
+		const channels = self.table(Channels);
+		const threads = self.table(Threads);
+		// Windows over every row: a Pi has a few bots, and a row per channel switched once.
+		const botRows = self.query(bots, query(Bots), BOTS_MAX);
+		const channelRows = self.query(channels, query(Channels), CHANNELS_MAX);
+		const secrets = self.get(Secrets, {});
+		const runtime = self.registry(ServerRuntime);
+		const statuses = self.writable<Readonly<Record<string, BotStatus>>>({});
+		const seen = self.writable<Readonly<Record<string, readonly KnownChannel[]>>>({});
+		const links = self.open(
+			async () => new Map<BotId, Running>(),
+			(running) => {
+				for (const run of running.values()) run.link.stop();
+				running.clear();
+			},
+		);
+		/** The channel rows in memory: by bot and channel, and the bridged ones by session. */
+		let byChannel = new Map<string, ChannelRow>();
+		let bySession = new Map<SessionId, ChannelRow>();
+		/** The attempt's context, for work no call carries (a message from Discord), once live. */
+		const live = new Promise<Ctx<PiRoamPrincipal>>((resolve) =>
+			self.onLive(async (ctx) => {
+				resolve(ctx);
+				await untilAborted(ctx);
+			}),
+		);
+
+		const setStatus = (bot: BotId, status: BotStatus | undefined) => {
+			const next = { ...statuses.value };
+			if (status === undefined) delete next[bot];
+			else next[bot] = status;
+			statuses.set(next);
+		};
+
+		/** Runs `fn` as the server (the only caller `SessionControl` and the things layer's makes take from here). */
+		const asServer = <T>(fn: (root: Ctx<PiRoamPrincipal>) => Promise<T>, ctx: Ctx<PiRoamPrincipal>) =>
+			runtime.value.host.root(fn, ctx);
+
+		/** Channel `channel`'s session for bot `bot`: the one it has while it is live, else a new one. */
+		const sessionFor = (bot: BotId, channel: KnownChannel, ctx: Ctx<PiRoamPrincipal>): Promise<SessionId> =>
+			asServer(async (root) => {
+				const id = channel.id as ChannelId;
+				const things = await root.get(Things, {});
+				const [row, owner] = await self.tx(
+					async (tx) => [await tx.get(channels, { bot, channel: id }), await tx.get(bots, { bot })] as const,
+					root,
+				);
+				if (owner === undefined) throw invalid("args", `discord: no bot ${bot}`);
+				if (row?.session !== undefined) {
+					const [state] = await things.archivedOf({ workspaces: [row.session] }, root);
+					if (state !== undefined && !state.archived) return row.session;
+				}
+				const by =
+					owner.owner === undefined
+						? ({ kind: "thing", thing: bot } as const)
+						: ({ kind: "person", person: owner.owner } as const);
+				const name = channel.name === "" ? `Discord ${channel.id}` : `#${channel.name}`;
+				const { workspace } = await makeWorkspace(
+					things,
+					SessionWorkspace,
+					{ workspace: owner.workspace, name, input: {}, by },
+					root,
+				);
+				const session = sessionOf(workspace);
+				await self.tx(async (tx) => tx.update(channels, { bot, channel: id }, { session }), root);
+				return session;
+			}, ctx);
+
+		/** Sends `input` (or the bridge's own `text`) to `conversation` of `session` (the main one when undefined). */
+		const send = (
+			session: SessionId,
+			conversation: ConversationKey | undefined,
+			input: {
+				readonly text: string;
+				readonly author: InputAuthor;
+				readonly requestId: string;
+				readonly steer: boolean;
+			},
+			ctx: Ctx<PiRoamPrincipal>,
+		) =>
+			asServer(
+				async (root) =>
+					(await root.get(SessionControl, { session })).send(
+						{
+							...(conversation === undefined ? {} : { conversation }),
+							text: input.text.slice(0, SAID_MAX),
+							author: input.author,
+							requestId: input.requestId,
+							whenBusy: input.steer ? "steer" : "followUp",
+						},
+						root,
+					),
+				ctx,
+			);
+
+		/** A Discord user's message as the session's input. */
+		const fromDiscord = (message: Inbound) => ({
+			text: `${message.author}: ${message.text}`,
+			author: { kind: "plugin", plugin: discordPlugin.name, name: authorName(message.author) } as const,
+			requestId: `discord:${message.id}`,
+			// A message written while the agent works reaches it at its next step.
+			steer: true,
+		});
+
+		/** Message `message` of bot `bot` (see the file's head). */
+		const onMessage = async (bot: BotId, run: Running, message: DiscordMessage) => {
+			const ctx = await live;
+			const place = await run.link.placeOf(message.channel_id);
+			if (place === undefined) return;
+			const channel = place.kind === "channel" ? place.channel : place.parent;
+			if (byChannel.get(channelKey(bot, channel.id))?.on !== true) return;
+			const input = inbound(message, (id) => run.link.nameOf(id));
+			if (input === undefined) return;
+			await run.link.turn(channel.id, async () => {
+				const session = await sessionFor(bot, channel, ctx);
+				if (place.kind === "thread") return toThread(bot, run, session, place, input, ctx);
+				await send(session, undefined, fromDiscord(input), ctx);
+				run.link.typing(channel.id);
+			});
+		};
+
+		/** Message `input` of thread `place` to its subagent of `session`, asking for one first if it has none. */
+		const toThread = async (
+			bot: BotId,
+			run: Running,
+			session: SessionId,
+			place: Extract<Place, { kind: "thread" }>,
+			input: Inbound,
+			ctx: Ctx<PiRoamPrincipal>,
+		) => {
+			const thread = place.thread.id as ChannelId;
+			const row = await self.tx(async (tx): Promise<{ readonly conversation?: ConversationKey }> => {
+				const now = await tx.get(threads, { bot, thread });
+				if (now !== undefined && now.session === session) return now;
+				// New, or of a session the channel no longer has: its subagent is asked for anew.
+				tx.put(threads, { bot, thread, channel: place.parent.id as ChannelId, session });
+				return {};
+			}, ctx);
+			if (row.conversation !== undefined && !run.awaiting.has(thread)) {
+				await send(session, row.conversation, fromDiscord(input), ctx);
+				run.link.typing(thread);
+				return;
+			}
+			run.pending.set(thread, [...(run.pending.get(thread) ?? []), input]);
+			run.link.typing(thread);
+			const asked = run.awaiting.get(thread);
+			if (asked !== undefined && epochNow() - asked < SETUP_RETRY_MS) return;
+			run.awaiting.set(thread, epochNow());
+			await send(
+				session,
+				undefined,
+				{
+					text: setupText(place),
+					author: { kind: "plugin", plugin: discordPlugin.name, name: BRIDGE_NAME },
+					requestId: `discord-setup:${thread}:${input.id}`,
+					// After what the agent works on now: a run of its own, whose answer stays in Pi.
+					steer: false,
+				},
+				ctx,
+			);
+		};
+
+		/** Posts `text` to channel `channel` of `run`'s bot, after what was posted there before. */
+		const post = (run: Running, channel: string, text: string) =>
+			run.link.turn(`post:${channel}`, async () => {
+				run.link.stopTyping(channel);
+				try {
+					await run.link.rest.post(channel, text);
+				} catch (error) {
+					reportError(`discord: posting to channel ${channel}`, error, await live);
+				}
+			});
+
+		/** Session `session`'s run end `report` (see the file's head). */
+		const onEnded = async (session: SessionId, report: RunReport, ctx: Ctx<PiRoamPrincipal>) => {
+			const channel = bySession.get(session);
+			const run = channel === undefined ? undefined : links.value.get(channel.bot);
+			if (channel === undefined || run === undefined) return;
+			if (report.main) return void post(run, channel.channel, textOf(report.end));
+			const thread = threadOfAgent(report.subagent ?? "");
+			if (thread === undefined) return;
+			const key = { bot: channel.bot, thread };
+			const row = await self.tx((tx) => tx.get(threads, key), ctx);
+			if (row === undefined || row.session !== session) return;
+			const asked = run.awaiting.has(thread);
+			if (!asked && row.conversation !== undefined) {
+				// Its subagent at work: a conversation other than the one kept is one the main agent started for it since.
+				if (row.conversation !== report.conversation)
+					await self.tx(async (tx) => tx.update(threads, key, { conversation: report.conversation }), ctx);
+				return void post(run, thread, textOf(report.end));
+			}
+			// The answer to the bridge's request: it names the subagent's conversation; the queued messages go there.
+			await self.tx(async (tx) => tx.update(threads, key, { conversation: report.conversation }), ctx);
+			run.awaiting.delete(thread);
+			const queued = run.pending.get(thread) ?? [];
+			run.pending.delete(thread);
+			if (report.end.kind === "failed") void post(run, thread, textOf(report.end));
+			if (queued.length === 0) return run.link.stopTyping(thread);
+			// After this call: the worker reporting waits for nothing of it.
+			void run.link
+				.turn(channel.channel, async () => {
+					const background = await live;
+					for (const input of queued) await send(session, report.conversation, fromDiscord(input), background);
+				})
+				.catch(async (error: unknown) =>
+					reportError(`discord: thread ${thread}'s first messages`, error, await live),
+				);
+		};
+
+		// The bots' links follow their rows: one per bot switched on with a token, made anew for a new token.
+		self.on(botRows, async ({ value: rows }, ctx) => {
+			if (rows.length >= BOTS_MAX) reportWarning(`discord: more than ${BOTS_MAX} bots; the rest are left out`, ctx);
+			const running = links.value;
+			const wanted = new Map(rows.filter((row) => row.enabled && row.token !== "").map((row) => [row.bot, row]));
+			for (const [bot, run] of running) {
+				if (wanted.get(bot)?.token === run.secret) continue;
+				run.link.stop();
+				running.delete(bot);
+				setStatus(bot, undefined);
+			}
+			for (const [bot, row] of wanted) {
+				if (running.has(bot)) continue;
+				let token: string;
+				try {
+					token = await withSecret(
+						secrets,
+						{ thing: bot, token: row.token },
+						(bytes) => new TextDecoder().decode(bytes),
+						ctx,
+					);
+				} catch (error) {
+					reportError(`discord: bot ${bot}'s token can't be read`, error, ctx);
+					setStatus(bot, { kind: "failed", why: "other", detail: "the token can't be read from Secrets" });
+					continue;
+				}
+				const run: Running = {
+					link: new Link({
+						token,
+						gateway: GATEWAY_URL,
+						api: API_URL,
+						// Cast: `ws`'s socket has the WHATWG listeners the gateway uses (`message`'s `data`, `close`'s code).
+						socket: (url) => new WebSocket(url) as unknown as GatewaySocket,
+						fetch: globalThis.fetch,
+						timers: GLOBAL_TIMERS,
+						events: {
+							status: (status) => {
+								if (links.value.get(bot) === run) setStatus(bot, statusOf(status));
+							},
+							channels: (list) => {
+								if (links.value.get(bot) === run) seen.set({ ...seen.value, [bot]: list });
+							},
+							message: (message) =>
+								void onMessage(bot, run, message).catch(async (error: unknown) =>
+									reportError("discord: a message from Discord", error, await live),
+								),
+						},
+						report: (what, error) => reportError(what, error, ctx),
+					}),
+					secret: row.token,
+					awaiting: new Map(),
+					pending: new Map(),
+				};
+				running.set(bot, run);
+				setStatus(bot, CONNECTING);
+				run.link.start();
+			}
+			// A bot gone or switched off shows no channels it saw.
+			const kept = Object.fromEntries(Object.entries(seen.value).filter(([bot]) => running.has(bot as BotId)));
+			if (Object.keys(kept).length !== Object.keys(seen.value).length) seen.set(kept);
+		});
+
+		self.on(channelRows, ({ value: rows }, ctx) => {
+			if (rows.length >= CHANNELS_MAX)
+				reportWarning(`discord: more than ${CHANNELS_MAX} channel rows; the rest are left out`, ctx);
+			byChannel = new Map(rows.map((row) => [channelKey(row.bot, row.channel), row]));
+			bySession = new Map(
+				rows.flatMap((row) => (row.on && row.session !== undefined ? [[row.session, row] as const] : [])),
+			);
+		});
+
+		// Secrets of a bot other than its token now (a save cancelled half-way) go at the start.
+		self.onLive(async (ctx) => {
+			const rows = await self.tx((tx) => tx.page(bots, query(Bots), BOTS_MAX), ctx);
+			for (const row of rows.items)
+				await secrets.keepOnly({ thing: row.bot, tokens: row.token === "" ? [] : [row.token] }, ctx);
+		});
+
+		return {
+			bots: self.derive([botRows, channelRows, statuses, seen], ([rows, channelList, now, known]) =>
+				viewsOf(rows, channelList, now, known),
+			),
+			sessions: self.derive([channelRows, seen], ([rows, known]) => bridgesOf(rows, known)),
+			made: ({ bot, workspace, owner }, ctx) =>
+				self.tx(async (tx) => {
+					tx.put(bots, { bot, workspace, ...(owner === undefined ? {} : { owner }), token: "", enabled: true });
+					return null;
+				}, ctx),
+			setToken: async ({ bot, token }, ctx) => {
+				const value = new TextEncoder().encode(token.trim());
+				let secret: string;
+				try {
+					secret = await secrets.put({ thing: bot, value }, ctx);
+				} finally {
+					value.fill(0);
+				}
+				let before: string;
+				try {
+					before = await self.tx(async (tx) => {
+						const row = await tx.get(bots, { bot });
+						if (row === undefined) throw invalid("args", `discord: no bot ${bot}`);
+						tx.update(bots, { bot }, { token: secret });
+						return row.token;
+					}, ctx);
+				} catch (error) {
+					await secrets.remove({ thing: bot, token: secret }, ctx);
+					throw error;
+				}
+				if (before !== "") await secrets.remove({ thing: bot, token: before }, ctx);
+				return null;
+			},
+			removeToken: async ({ bot }, ctx) => {
+				const before = await self.tx(async (tx) => {
+					const row = await tx.get(bots, { bot });
+					if (row === undefined || row.token === "") return "";
+					tx.update(bots, { bot }, { token: "" });
+					return row.token;
+				}, ctx);
+				if (before !== "") await secrets.remove({ thing: bot, token: before }, ctx);
+				return null;
+			},
+			setEnabled: ({ bot, enabled }, ctx) =>
+				self.tx(async (tx) => {
+					if ((await tx.get(bots, { bot })) === undefined) throw invalid("args", `discord: no bot ${bot}`);
+					tx.update(bots, { bot }, { enabled });
+					return null;
+				}, ctx),
+			switchChannel: ({ bot, channel, on }, ctx) =>
+				self.tx(async (tx) => {
+					if ((await tx.get(bots, { bot })) === undefined) throw invalid("args", `discord: no bot ${bot}`);
+					const row = await tx.get(channels, { bot, channel });
+					if (row === undefined) tx.put(channels, { bot, channel, on });
+					else if (row.on !== on) tx.update(channels, { bot, channel }, { on });
+					const all = await tx.page(
+						channels,
+						query(Channels).where((each) => eq(each.bot, bot)),
+						CHANNELS_MAX,
+					);
+					return all.items.filter((each) => each.on).map((each) => each.channel);
+				}, ctx),
+			clear: ({ bot }, ctx) =>
+				self.tx(async (tx) => {
+					tx.delete(bots, { bot });
+					tx.deleteWhere(channels, (row) => eq(row.bot, bot));
+					tx.deleteWhere(threads, (row) => eq(row.bot, bot));
+					return null;
+				}, ctx),
+			ended: async ({ session, report }, ctx) => {
+				await onEnded(session, report, ctx);
+				return null;
+			},
+		};
+	});
+}
+
+/** The key of bot `bot`'s channel `channel` in the bridge's memory. */
+function channelKey(bot: BotId, channel: string): string {
+	return JSON.stringify([bot, channel]);
+}
+
+/** A gateway's status as the bot shows it. */
+function statusOf(status: GatewayStatus): BotStatus {
+	switch (status.kind) {
+		case "connecting":
+			return { kind: "connecting", detail: status.detail.slice(0, 1000) };
+		case "ready":
+			return { kind: "connected", user: (status.user.global_name ?? status.user.username).slice(0, 200) };
+		case "failed":
+			return { kind: "failed", why: status.why, detail: status.detail.slice(0, 1000) };
+	}
+}
+
+/** What a run's end posts: its answer, or why there is none. */
+function textOf(end: RunEnded): string {
+	if (end.kind === "answer") return end.text;
+	return `⚠️ No answer (${end.reason}${end.detail === "" ? "" : `: ${end.detail}`})`;
+}
+
+/** Every bot's view (see `BotView`) from its row, its channel rows, its link's status and the channels it sees. */
+function viewsOf(
+	rows: readonly { bot: BotId; token: string; enabled: boolean }[],
+	channelRows: readonly ChannelRow[],
+	statuses: Readonly<Record<string, BotStatus>>,
+	seen: Readonly<Record<string, readonly KnownChannel[]>>,
+): Record<string, BotView> {
+	const views: Record<string, BotView> = {};
+	for (const row of rows) {
+		const own = new Map(
+			channelRows.filter((each) => each.bot === row.bot).map((each) => [each.channel as string, each]),
+		);
+		const known = seen[row.bot] ?? [];
+		const seenIds = new Set(known.map((each) => each.id));
+		const channelsOf: BotChannel[] = [
+			...known.map((each) => {
+				const stored = own.get(each.id);
+				return {
+					// Cast: a channel's id as Discord sent it (a snowflake).
+					channel: each.id as ChannelId,
+					name: each.name.slice(0, 200),
+					guild: each.guild.slice(0, 200),
+					on: stored?.on ?? false,
+					session: stored?.on === true ? (stored.session ?? null) : null,
+				};
+			}),
+			...[...own.values()]
+				.filter((each) => each.on && !seenIds.has(each.channel))
+				.map((each) => ({ channel: each.channel, name: "", guild: "", on: true, session: each.session ?? null })),
+		];
+		views[row.bot] = {
+			status: !row.enabled ? OFF : row.token === "" ? NO_TOKEN : (statuses[row.bot] ?? CONNECTING),
+			token: row.token !== "",
+			enabled: row.enabled,
+			channels: channelsOf,
+		};
+	}
+	return views;
+}
+
+/** Every bridged session's channel, by the session's id (names as its bot sees them now, `""` while unseen). */
+function bridgesOf(
+	rows: readonly ChannelRow[],
+	seen: Readonly<Record<string, readonly KnownChannel[]>>,
+): Record<string, Bridge> {
+	const bridges: Record<string, Bridge> = {};
+	for (const row of rows) {
+		if (!row.on || row.session === undefined) continue;
+		const known = seen[row.bot]?.find((each) => each.id === row.channel);
+		bridges[row.session] = { channel: known?.name ?? "", guild: known?.guild ?? "" };
+	}
+	return bridges;
+}
+
+/** What the bridge asks a channel's main agent to start thread `place`'s subagent with (English: it is a prompt). */
+function setupText({ thread, parent }: Extract<Place, { kind: "thread" }>): string {
+	const name = threadAgent(thread.id as ChannelId);
+	const where = `#${parent.name}${parent.guild === "" ? "" : ` of the server "${parent.guild}"`}`;
+	const task =
+		`You are the agent of the Discord thread "${thread.name}" in ${where}, bridged by the Discord plugin. ` +
+		"Messages people write there come to you from the Discord plugin, each starting with its author's name; your " +
+		"final answer to each is posted to the thread. Answer this first message with the one word: ready";
+	return (
+		`The Discord thread "${thread.name}" was opened in ${where}. It gets a subagent of its own, which the Discord ` +
+		"plugin talks to directly. Run exactly this script now, then end your turn with the one word: ok\n\n" +
+		"```js\n" +
+		`const name = ${JSON.stringify(name)};\n` +
+		`const task = ${JSON.stringify(task)};\n` +
+		"try {\n" +
+		"\treturn await tools.pi__subagents__tools__spawn({ name, task, wait: true });\n" +
+		"} catch {\n" +
+		'\treturn await tools.pi__subagents__tools__send({ to: name, message: "Answer with the one word: ready", wait: true });\n' +
+		"}\n" +
+		"```"
+	);
+}
+
+/** Resolves once `ctx` is aborted (the attempt ended). */
+function untilAborted(ctx: Ctx<PiRoamPrincipal>): Promise<void> {
+	const signal = ctx.abortSignal;
+	if (signal === undefined) return new Promise(() => {});
+	if (signal.aborted) return Promise.resolve();
+	return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+}
