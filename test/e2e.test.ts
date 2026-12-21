@@ -2,7 +2,9 @@
 // (`fake-discord.ts`). The owner adds a bot in Pi, pastes its token and switches a channel on; then a message in the
 // channel makes the channel's session and its main agent's answer is posted back, and a message in a thread of it has
 // the main agent spawn the thread's subagent, whose answers are posted to the thread (the subagent's "ready" and the
-// main agent's "ok" stay in Pi). One server per case: each case's world is its own.
+// main agent's "ok" stay in Pi). Also: a channel switched off and a bot's message are ignored, people writing in Pi get
+// their answers in Pi only, an archived channel session is replaced, a refused token shows, the switch disconnects.
+// One server per case: each case's world is its own.
 
 import assert from "node:assert/strict";
 import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
@@ -32,6 +34,7 @@ import {
 	type TestServer,
 	testModelProvider,
 	testServer,
+	thingsStore,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
@@ -254,6 +257,27 @@ it("posts no answer to people writing in Pi: their talk with the channel's sessi
 		discord.posted.map((post) => post.content),
 		["Hello from the channel.", "Second answer."],
 	);
+});
+
+it("starts a new session for a channel whose session was archived", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.length > 0);
+	const sessionNow = () =>
+		asOwner(async (ctx) => {
+			const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+			return (await until(ref.channels!, (list) => list[0]?.session !== null, within("a session", ctx)))[0]!
+				.session!;
+		});
+	const first = await sessionNow();
+	await (await thingsStore(t.host, context)).setArchived({ parent: pi, workspace: first, archived: true }, context);
+	discord.message(GENERAL, "Ann", "Anyone home?");
+	await discord.until((posted) => posted.length > 1);
+	// The new session's first answer: the script's first.
+	assert.deepEqual(
+		discord.posted.map((post) => post.content),
+		["Hello from the channel.", "Hello from the channel."],
+	);
+	assert.notEqual(await sessionNow(), first);
 });
 
 it("says Discord refused the token", async () => {
