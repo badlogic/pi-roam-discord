@@ -83,7 +83,7 @@ function mainScript(threadModel: unknown): string[] {
 		callAnswer("codemode", {
 			code:
 				'const name = "discord-300";\n' +
-				`try { return await tools.pi__subagents__tools__spawn({ name, task: "Answer with the one word: ready", model: ${JSON.stringify(threadModel)}, wait: true }); }\n` +
+				`try { return await tools.pi__subagents__tools__spawn({ name, task: "Answer with the one word: ready", context: "fork", model: ${JSON.stringify(threadModel)}, wait: true }); }\n` +
 				'catch { return await tools.pi__subagents__tools__send({ to: name, message: "Answer with the one word: ready", wait: true }); }',
 		}),
 		"ok",
@@ -92,7 +92,8 @@ function mainScript(threadModel: unknown): string[] {
 }
 
 /** The thread's subagent's answers: its "ready", then its answer to the thread's message. */
-const THREAD_SCRIPT = ["ready", "Hello from the thread.", "Thread again."];
+// Forked from the main conversation after its one answer, the subagent's first request has one answer before it.
+const THREAD_SCRIPT = ["(the main conversation's)", "ready", "Hello from the thread.", "Thread again."];
 
 let t: TestServer;
 let discord: FakeDiscord;

@@ -6,7 +6,8 @@
 //   writer's name; its main agent's answers come back through the session's worker (`DiscordRelay`) and are posted.
 // - A message in a thread of such a channel goes to the thread's subagent of that session. Server code can't start a
 //   subagent (the subagent tools are the agents' own), so at a thread's first message the bridge asks the main agent,
-//   as "Discord bridge", to spawn one named `discord-<thread>` (or wake it, when one of that name is there already).
+//   as "Discord bridge", to spawn one named `discord-<thread>`, forked from its conversation as it was before that
+//   request (or wake it, when one of that name is there already).
 //   Its first answer (a "ready") names its conversation: the bridge keeps it on the thread's row, posts nothing of it,
 //   and sends the thread's messages queued meanwhile. A request with no answer within `SETUP_RETRY_MS` is asked again
 //   at the thread's next message.
@@ -722,18 +723,22 @@ function bridgesOf(
 function setupText({ thread, parent }: Extract<Place, { kind: "thread" }>): string {
 	const name = threadAgent(thread.id as ChannelId);
 	const where = `#${parent.name}${parent.guild === "" ? "" : ` of the server "${parent.guild}"`}`;
+	// Forked: it starts from the main conversation as it was before this request (it knows the channel's talk so far,
+	// and not this request), with the main agent's model and tools.
 	const task =
-		`You are the agent of the Discord thread "${thread.name}" in ${where}, bridged by the Discord plugin. ` +
-		"Messages people write there come to you from the Discord plugin, each starting with its author's name; your " +
-		"final answer to each is posted to the thread. Answer this first message with the one word: ready";
+		`From now on you answer in the Discord thread "${thread.name}" of ${where}, opened from the channel you know, ` +
+		"bridged by the Discord plugin: when someone mentions you there, the Discord plugin sends you what was written in " +
+		"the thread since you were last mentioned (the first time: since it started, its starter message included), and " +
+		"your final answer is posted to the thread. Answer this message with the one word: ready";
 	return (
-		`The Discord thread "${thread.name}" was opened in ${where}. It gets a subagent of its own, which the Discord ` +
-		"plugin talks to directly. Run exactly this script now, then end your turn with the one word: ok\n\n" +
+		`The Discord thread "${thread.name}" was opened in ${where}. It gets a subagent of its own, forked from this ` +
+		"conversation, which the Discord plugin talks to directly. Run exactly this script now, then end your turn with " +
+		"the one word: ok\n\n" +
 		"```js\n" +
 		`const name = ${JSON.stringify(name)};\n` +
 		`const task = ${JSON.stringify(task)};\n` +
 		"try {\n" +
-		"\treturn await tools.pi__subagents__tools__spawn({ name, task, wait: true });\n" +
+		'\treturn await tools.pi__subagents__tools__spawn({ name, task, context: "fork", wait: true });\n' +
 		"} catch {\n" +
 		'\treturn await tools.pi__subagents__tools__send({ to: name, message: "Answer with the one word: ready", wait: true });\n' +
 		"}\n" +
