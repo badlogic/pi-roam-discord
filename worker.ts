@@ -186,18 +186,22 @@ function mainText({ channel, guild }: Bridge): string {
 		`This session is ${where}, bridged by the Discord plugin. You are pulled in when someone mentions you there: an ` +
 		"input from the Discord plugin is what was written in the channel since you were last mentioned, oldest first, " +
 		"one `Name (<@id>): text` paragraph each (write <@id> to mention someone), its last one the message that mentions " +
-		"you. Your final answer of each run is posted to the channel as you " +
-		"write it, unless the run only answered people writing in Pi: write Discord Markdown (no tables, no HTML); a long " +
-		"answer is split into messages of 2000 characters. Each thread of the channel has a subagent of its own, named " +
+		"you; attachments are saved on your machine, their paths given. Your final answer of each run is posted to the " +
+		"channel as the reply, unless the run only answered people writing in Pi: write Discord Markdown (no tables, no " +
+		`HTML); a long answer is split into messages of 2000 characters. To send a file, call ${SEND_FILE_NAME}. ` +
+		"Each thread of the channel has a subagent of its own, named " +
 		"discord-<thread id>, which the Discord plugin talks to directly: never message those subagents or repeat their " +
 		`answers. When "${BRIDGE_NAME}" asks you to start or wake one, do exactly what it says and nothing else.`
 	);
 }
 
+/** The send-file tool's name as the agents call it. */
+const SEND_FILE_NAME = "badlogic__discord__bot__send_file";
+
 /** What a thread's subagent is told (English, as above). */
 const THREAD_TEXT =
 	"You are the agent of a Discord thread, bridged by the Discord plugin. You are pulled in when someone mentions you " +
 	"there: an input from the Discord plugin is what was written in the thread since you were last mentioned, oldest " +
-	"first, one `Name (<@id>): text` paragraph each, its last one the message that mentions you. Your final answer to " +
-	"each is posted to the thread " +
-	"as you write it: write Discord Markdown (no tables, no HTML); a long answer is split into messages of 2000 characters.";
+	"first, one `Name (<@id>): text` paragraph each, its last one the message that mentions you; attachments are saved " +
+	"on your machine, their paths given. Your final answer to each is posted to the thread as the reply: write Discord " +
+	`Markdown (no tables, no HTML); a long answer is split into messages of 2000 characters. To send a file, call ${SEND_FILE_NAME}.`;

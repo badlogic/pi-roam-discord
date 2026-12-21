@@ -34,9 +34,9 @@ beforeEach(() => {
 	});
 });
 
-it("posts a long text as messages in order, with the token, pinging nobody", async () => {
+it("posts a long text as messages in order, with the token, pinging users only, the first one a reply", async () => {
 	const text = Array.from({ length: 200 }, (_, i) => `line ${i} ${"z".repeat(30)}`).join("\n");
-	const ids = await rest.post("42", text);
+	const ids = await rest.post("42", text, "7");
 	assert.ok(calls.length > 1);
 	assert.deepEqual(
 		ids,
@@ -45,7 +45,17 @@ it("posts a long text as messages in order, with the token, pinging nobody", asy
 	for (const call of calls) {
 		assert.equal(call.url, "https://discord.test/api/v10/channels/42/messages");
 		assert.equal(call.headers.authorization, "Bot t0k3n");
-		assert.deepEqual((call.body as { allowed_mentions: unknown }).allowed_mentions, { parse: [] });
+		assert.deepEqual((call.body as { allowed_mentions: unknown }).allowed_mentions, {
+			parse: ["users"],
+			replied_user: true,
+		});
+	}
+	assert.deepEqual((calls[0]!.body as { message_reference?: unknown }).message_reference, {
+		message_id: "7",
+		fail_if_not_exists: false,
+	});
+	for (const call of calls.slice(1)) {
+		assert.equal((call.body as { message_reference?: unknown }).message_reference, undefined);
 	}
 	assert.equal(calls.map((call) => (call.body as { content: string }).content).join("\n"), text);
 });
