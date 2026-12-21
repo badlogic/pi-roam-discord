@@ -3,5 +3,6 @@
 	"name": "badlogic.discord",
 	"version": "0.1.0",
 	"title": "Discord",
-	"description": "A Discord bot bridged into Pi: each channel it is enabled for gets a session of its own, each thread there a subagent of that session."
+	"description": "A Discord bot bridged into Pi: each channel it is enabled for gets a session of its own, each thread there a subagent of that session.",
+	"icon": "forum"
 }
