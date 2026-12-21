@@ -29,6 +29,16 @@ export type FakeOptions = {
 	readonly more?: readonly FakeChannel[];
 	/** Whether the bot is in the server from the start (`join` adds it later); left out, it is. */
 	readonly joined?: boolean;
+	/**
+	 * More tokens it takes: another application's bot (in no server), or the same one's after a reset (`joined`: in the
+	 * server as the first token's bot is).
+	 */
+	readonly others?: readonly {
+		readonly token: string;
+		readonly application: string;
+		readonly name: string;
+		readonly joined?: true;
+	}[];
 };
 
 /** Discord on localhost (see the file's head). */
@@ -138,7 +148,9 @@ export class FakeDiscord {
 			const payload = JSON.parse(String(raw)) as { op: number; d: { token?: string } };
 			if (payload.op === 1) return socket.send(JSON.stringify({ op: 11 }));
 			if (payload.op !== 2 && payload.op !== 6) return;
-			if (payload.d.token !== this.#options.token) return socket.close(4004, "Authentication failed.");
+			const other = this.#options.others?.find((each) => each.token === payload.d.token);
+			if (payload.d.token !== this.#options.token && other === undefined)
+				return socket.close(4004, "Authentication failed.");
 			if (this.refuseIntents) return socket.close(4014, "Disallowed intent(s).");
 			this.#sockets.add(socket);
 			socket.on("close", () => this.#sockets.delete(socket));
@@ -147,10 +159,15 @@ export class FakeDiscord {
 			send("READY", {
 				session_id: "fake-session",
 				resume_gateway_url: this.gateway,
-				user: { id: "bot-1", username: "pibot", global_name: "Pi Bot", bot: true },
-				application: { id: FAKE_APPLICATION, flags: 0 },
+				user: {
+					id: other?.application ?? FAKE_APPLICATION,
+					username: "pibot",
+					global_name: other?.name ?? "Pi Bot",
+					bot: true,
+				},
+				application: { id: other?.application ?? FAKE_APPLICATION, flags: 0 },
 			});
-			if (this.#joined) send("GUILD_CREATE", this.#guildCreate());
+			if (this.#joined && (other === undefined || other.joined === true)) send("GUILD_CREATE", this.#guildCreate());
 			this.#readied = Promise.resolve();
 			for (const resolve of this.#readyWaiters.splice(0)) resolve();
 		});
@@ -164,7 +181,8 @@ export class FakeDiscord {
 			response.writeHead(status, { "content-type": "application/json" });
 			response.end(JSON.stringify(value));
 		};
-		if (request.headers.authorization !== `Bot ${this.#options.token}`)
+		const tokens = [this.#options.token, ...(this.#options.others ?? []).map((each) => each.token)];
+		if (!tokens.some((token) => request.headers.authorization === `Bot ${token}`))
 			return json(401, { message: "401: Unauthorized" });
 		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(request.url ?? "");
 		if (match === null) return json(404, { message: "Unknown route" });

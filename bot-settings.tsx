@@ -78,9 +78,12 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 	const links = useLinks();
 	const { t } = useBotMessages();
 	const [typed, setTyped] = useState("");
+	/** The bot before the last token saved here: its application, and how many channel sessions it had. */
+	const [before, setBefore] = useState<{ readonly application: string; readonly sessions: number }>();
 	const save = () => {
 		const value = typed.trim();
 		if (edit === undefined || value === "") return;
+		setBefore({ application, sessions: channels.filter((channel) => channel.session !== null).length });
 		void action.run(async (ctx) => {
 			await edit.setToken({ token: value }, ctx);
 			setTyped("");
@@ -89,6 +92,11 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 	const sessionHref = (channel: BotChannel) =>
 		channel.session === null ? undefined : links.href({ kind: "workspace", workspace: channel.session });
 	const connected = status.kind === "connected";
+	// Another application's token started the bot over: its sessions stay in Pi, no longer bridged.
+	const dropped =
+		before !== undefined && before.application !== "" && application !== "" && application !== before.application
+			? before.sessions
+			: 0;
 	const invite = isSnowflake(application) ? inviteUrl(application) : undefined;
 	/** The token's field and Save, in a card. */
 	const tokenForm = (
@@ -257,6 +265,7 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 						<Heading level={3} size={5}>
 							{next.title}
 						</Heading>
+						{dropped > 0 && <Text data-discord-dropped="">{t("droppedSessions", dropped)}</Text>}
 						{next.body}
 					</Stack>
 				</Card>

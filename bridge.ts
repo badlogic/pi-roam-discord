@@ -13,6 +13,10 @@
 // - Work for one channel and its threads is taken one at a time, so a channel's first messages make one session and
 //   reach it in order.
 //
+// - What a bot knows is its Discord application's (its bot user's): a token of another application starts it over (its
+//   channels, their switches, its threads' subagents dropped; the sessions made stay in Pi, no longer bridged), a new
+//   token of the same one keeps all. The channels listed are what the connected bot's gateway reports now.
+//
 // The token is read from Secrets only to connect; the rows keep Secrets' token for it, never the value. Discord's
 // addresses are its own unless `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` name others (a test's stand-in).
 
@@ -34,6 +38,7 @@ import {
 	SessionId as SessionIdSchema,
 	sessionOf,
 	str,
+	type Tx,
 	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey, InputAuthor } from "@earendil-works/pi-roam/v1/harness";
@@ -103,6 +108,16 @@ const Threads = discordPlugin.table("threads", {
 	key: ["bot", "thread"],
 });
 
+/**
+ * One row per bot: the Discord application (its bot user) its channel and thread rows belong to. What a bot knows is
+ * its application's: a token of another one starts it over (`adopt`).
+ */
+const Apps = discordPlugin.table("apps", {
+	version: 1,
+	columns: { bot: BotId, application: str() },
+	key: ["bot"],
+});
+
 /** A channel row as the bridge keeps it in memory. */
 type ChannelRow = {
 	readonly bot: BotId;
@@ -132,6 +147,20 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const bots = self.table(Bots);
 		const channels = self.table(Channels);
 		const threads = self.table(Threads);
+		const apps = self.table(Apps);
+		/**
+		 * Bot `bot`'s rows taken for application `application` in `tx`: one of another application (or of none recorded,
+		 * rows from before the application was kept) drops its channels and threads (their sessions stay in Pi, no longer
+		 * bridged), the same one keeps them (a reset token). Answers whether it dropped them.
+		 */
+		const adopt = async (tx: Tx, bot: BotId, application: string): Promise<boolean> => {
+			const now = await tx.get(apps, { bot });
+			if (now?.application === application) return false;
+			tx.deleteWhere(channels, (row) => eq(row.bot, bot));
+			tx.deleteWhere(threads, (row) => eq(row.bot, bot));
+			tx.put(apps, { bot, application });
+			return true;
+		};
 		// Windows over every row: a Pi has a few bots, and a row per channel switched once.
 		const botRows = self.query(bots, query(Bots), BOTS_MAX);
 		const channelRows = self.query(channels, query(Channels), CHANNELS_MAX);
@@ -392,8 +421,16 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 									status.kind === "ready" &&
 									status.application !== undefined &&
 									isSnowflake(status.application)
-								)
+								) {
 									setApplication(bot, status.application);
+									// Discord names the application for sure (a token it can't be read from included).
+									const application = status.application;
+									void live
+										.then((background) => self.tx((tx) => adopt(tx, bot, application), background))
+										.catch(async (error: unknown) =>
+											reportError(`discord: bot ${bot}'s application`, error, await live),
+										);
+								}
 							},
 							channels: (list) => {
 								if (links.value.get(bot) === run) seen.set({ ...seen.value, [bot]: list });
@@ -411,6 +448,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				};
 				running.set(bot, run);
 				setStatus(bot, CONNECTING);
+				// A new connection lists what its gateway reports, nothing an earlier one saw.
+				const { [bot]: _before, ...others } = seen.value;
+				seen.set(others);
 				setApplication(bot, applicationOfToken(token));
 				run.link.start();
 			}
@@ -460,6 +500,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 						const row = await tx.get(bots, { bot });
 						if (row === undefined) throw invalid("args", `discord: no bot ${bot}`);
 						tx.update(bots, { bot }, { token: secret });
+						// Another application's token starts the bot over now; one it can't be read from, at READY.
+						const application = applicationOfToken(token);
+						if (application !== undefined) await adopt(tx, bot, application);
 						return row.token;
 					}, ctx);
 				} catch (error) {
@@ -507,6 +550,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					tx.delete(bots, { bot });
 					tx.deleteWhere(channels, (row) => eq(row.bot, bot));
 					tx.deleteWhere(threads, (row) => eq(row.bot, bot));
+					tx.delete(apps, { bot });
 					return null;
 				}, ctx),
 			ended: async ({ session, report }, ctx) => {
@@ -556,24 +600,19 @@ function viewsOf(
 		const own = new Map(
 			channelRows.filter((each) => each.bot === row.bot).map((each) => [each.channel as string, each]),
 		);
+		// What the connected bot's gateway reports now, nothing else: no channel of a server it left or of another bot.
 		const known = seen[row.bot] ?? [];
-		const seenIds = new Set(known.map((each) => each.id));
-		const channelsOf: BotChannel[] = [
-			...known.map((each) => {
-				const stored = own.get(each.id);
-				return {
-					// Cast: a channel's id as Discord sent it (a snowflake).
-					channel: each.id as ChannelId,
-					name: each.name.slice(0, 200),
-					guild: each.guild.slice(0, 200),
-					on: stored?.on ?? false,
-					session: stored?.on === true ? (stored.session ?? null) : null,
-				};
-			}),
-			...[...own.values()]
-				.filter((each) => each.on && !seenIds.has(each.channel))
-				.map((each) => ({ channel: each.channel, name: "", guild: "", on: true, session: each.session ?? null })),
-		];
+		const channelsOf: BotChannel[] = known.map((each) => {
+			const stored = own.get(each.id);
+			return {
+				// Cast: a channel's id as Discord sent it (a snowflake).
+				channel: each.id as ChannelId,
+				name: each.name.slice(0, 200),
+				guild: each.guild.slice(0, 200),
+				on: stored?.on ?? false,
+				session: stored?.on === true ? (stored.session ?? null) : null,
+			};
+		});
 		views[row.bot] = {
 			status: !row.enabled ? OFF : row.token === "" ? NO_TOKEN : (statuses[row.bot] ?? CONNECTING),
 			token: row.token !== "",

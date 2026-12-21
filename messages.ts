@@ -67,6 +67,10 @@ export const messages = discordPlugin.messages({
 		readyBody: (channels: string) =>
 			`The bot answers in ${channels}. Write something there to try it: once it answered, the channel's row below opens its session.`,
 		channelUnseen: "The bot doesn't see this channel now",
+		droppedSessions: (count: number) =>
+			count === 1
+				? "The old bot's channel session stays in Pi; it is no longer bridged."
+				: `The old bot's ${count} channel sessions stay in Pi; they're no longer bridged.`,
 		// The bot's own rows.
 		bot: "Bot",
 		token: "Token",
@@ -135,6 +139,10 @@ export const messages = discordPlugin.messages({
 		readyBody: (channels: string) =>
 			`Der Bot antwortet in ${channels}. Schreib dort etwas, um es auszuprobieren: Sobald er geantwortet hat, öffnet die Zeile des Kanals unten seine Sitzung.`,
 		channelUnseen: "Der Bot sieht diesen Kanal gerade nicht",
+		droppedSessions: (count: number) =>
+			count === 1
+				? "Die Kanal-Sitzung des alten Bots bleibt in Pi; sie ist nicht mehr verbunden."
+				: `Die ${count} Kanal-Sitzungen des alten Bots bleiben in Pi; sie sind nicht mehr verbunden.`,
 		bot: "Bot",
 		token: "Token",
 		tokenSaved: "Gespeichert",

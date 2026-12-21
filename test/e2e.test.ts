@@ -17,6 +17,7 @@ import {
 	BACKGROUND_CONTEXT as context,
 	idOf,
 	type PiRoamPrincipal,
+	type Reference,
 	ThingsList,
 	until,
 	uuidv7,
@@ -54,7 +55,17 @@ async function pluginCopy(): Promise<string> {
 			await cp(join(ROOT, name), join(copy, name), { recursive: true });
 	return copy;
 }
-const TOKEN = "fake-bot-token";
+/** A bot token as Discord makes them: its first part the bot's (its application's) id in base64. */
+function tokenOf(application: string, secret: string): string {
+	return `${btoa(application).replace(/=+$/, "")}.GabcDE.${secret}`;
+}
+
+const TOKEN = tokenOf(FAKE_APPLICATION, "first");
+/** The same application's token after Reset Token. */
+const RESET = tokenOf(FAKE_APPLICATION, "reset");
+/** Another application's bot, in no server. */
+const OTHER_APPLICATION = "998877665544332211";
+const OTHER = tokenOf(OTHER_APPLICATION, "other");
 const GENERAL = "100" as ChannelId;
 const THREAD = "300";
 const RANDOM = "102";
@@ -103,6 +114,10 @@ beforeEach(async () => {
 			{ id: RANDOM, type: 0, name: "random" },
 		],
 		more: [{ id: THREAD, type: 11, name: "Ideas", parent_id: GENERAL }],
+		others: [
+			{ token: OTHER, application: OTHER_APPLICATION, name: "Other Bot" },
+			{ token: RESET, application: FAKE_APPLICATION, name: "Pi Bot", joined: true },
+		],
 	});
 	process.env.PI_DISCORD_GATEWAY_URL = discord.gateway;
 	process.env.PI_DISCORD_API_URL = discord.api;
@@ -280,6 +295,83 @@ it("starts a new session for a channel whose session was archived", async () => 
 		["Hello from the channel.", "Hello from the channel."],
 	);
 	assert.notEqual(await sessionNow(), first);
+});
+
+/** The bot's reference, as the owner holds it, for `fn`. */
+function onBot<T>(fn: (ref: Reference<typeof BotKind.contract>, ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promise<T> {
+	return asOwner(async (ctx) => fn(await ctx.get(BotKind.contract, { workspace: pi, thing: bot }), ctx));
+}
+
+it("starts over for another application's token: channels and links dropped, their sessions kept in Pi", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.length > 0);
+	const session = await onBot(
+		async (ref, ctx) =>
+			(await until(ref.channels!, (list) => list[0]?.session !== null, within("the session", ctx)))[0]!.session!,
+	);
+	await onBot(async (ref, ctx) => {
+		await withTicks(ref, "edit")!.setToken({ token: OTHER }, ctx);
+		await until(
+			ref.status!,
+			(status) => status.kind === "connected" && status.user === "Other Bot",
+			within("the other bot connected", ctx),
+		);
+		assert.equal(
+			await until(ref.application!, (id) => id === OTHER_APPLICATION, within("its id", ctx)),
+			OTHER_APPLICATION,
+		);
+		// The other bot is in no server: nothing of the first one's is listed.
+		await until(ref.channels!, (list) => list.length === 0, within("no channels", ctx));
+	});
+	// Its session stays in Pi, as it was.
+	const [state] = await t.host.root(
+		async (ctx) => (await ctx.get(Things, {})).archivedOf({ workspaces: [session] }, ctx),
+		context,
+	);
+	assert.deepEqual(state, { workspace: session, archived: false });
+	// Back to the first application: it starts over too, #general off and unlinked.
+	await onBot(async (ref, ctx) => {
+		await withTicks(ref, "edit")!.setToken({ token: TOKEN }, ctx);
+		const list = await until(ref.channels!, (now) => now.length === 2, within("its channels again", ctx));
+		assert.deepEqual(
+			list.map((channel) => [channel.channel, channel.on, channel.session]),
+			[
+				[GENERAL, false, null],
+				[RANDOM, false, null],
+			],
+		);
+	});
+});
+
+it("keeps everything for a new token of the same application (Reset Token)", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.length > 0);
+	const before = await onBot(async (ref, ctx) =>
+		until(ref.channels!, (list) => list[0]?.session !== null, within("the session", ctx)),
+	);
+	await onBot(async (ref, ctx) => {
+		await withTicks(ref, "edit")!.setToken({ token: RESET }, ctx);
+		await until(ref.status!, (status) => status.kind === "connected", within("connected again", ctx));
+		await until(
+			ref.channels!,
+			(list) => JSON.stringify(list) === JSON.stringify(before),
+			within("its channels as they were", ctx),
+		);
+	});
+	discord.message(GENERAL, "Ann", "Still there?");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(
+		discord.posted.map((post) => post.channel),
+		[GENERAL, GENERAL],
+	);
+});
+
+it("lists no channel of a server the bot was removed from", async () => {
+	discord.dispatch("GUILD_DELETE", { id: "g1" });
+	await onBot(async (ref, ctx) => {
+		await until(ref.channels!, (list) => list.length === 0, within("the server gone", ctx));
+		assert.match(JSON.stringify(ref.status!.value), /connected/);
+	});
 });
 
 it("says Discord refused the token", async () => {

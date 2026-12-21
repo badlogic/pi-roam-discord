@@ -48,8 +48,11 @@ let page: PageStandIns | undefined;
 afterEach(() => page?.close(context));
 
 /** The page with `state`'s bot in Pi, its reader holding `ticks`; every method taken and logged. */
-async function opened(ticks: string[], state: Bot): Promise<PageStandIns> {
+async function opened(ticks: string[], state: Bot, saved?: Bot): Promise<PageStandIns> {
 	const token = standInValue<boolean>(state.token);
+	const application = standInValue(state.application);
+	const channels = standInValue([...state.channels]);
+	const status = standInValue(state.status);
 	page = await pageStandIns(
 		{
 			builtIns: ["things", "transcript", "mentions", "preferences"],
@@ -62,13 +65,19 @@ async function opened(ticks: string[], state: Bot): Promise<PageStandIns> {
 			serve: [
 				// Each method is recorded as called (`log.calls`) and taken.
 				standIn(BotKind, ({ self }) => ({
-					status: () => standInValue(state.status).watch(self),
+					status: () => status.watch(self),
 					token: () => token.watch(self),
-					application: () => standInValue(state.application).watch(self),
+					application: () => application.watch(self),
 					enabled: () => standInValue(state.enabled).watch(self),
-					channels: () => standInValue([...state.channels]).watch(self),
+					channels: () => channels.watch(self),
+					// A save turns the bot into `saved`'s (another application's), as the server does; else it has a token.
 					setToken: async () => {
 						token.set(true);
+						if (saved !== undefined) {
+							application.set(saved.application);
+							channels.set([...saved.channels]);
+							status.set(saved.status);
+						}
 						return null;
 					},
 					removeToken: async () => null,
@@ -216,4 +225,35 @@ it("shows a reader no card and no field, and no switch that turns", async () => 
 	assert.equal(document.querySelector("[data-discord-replace-field]"), null);
 	await on.user.click(document.querySelector<HTMLElement>('[data-discord-channel="102"]')!);
 	assert.deepEqual(calls(on, "switchChannel"), []);
+});
+
+it("says the old bot's sessions stay in Pi when another application's token starts the bot over", async () => {
+	const on = await opened(["read", "edit"], RUNNING, {
+		...RUNNING,
+		application: "998877665544332211",
+		channels: [],
+		status: { kind: "connected", user: "Other Bot" },
+	});
+	await on.user.type(
+		await drawn<HTMLInputElement>("[data-discord-replace-field] input, input[data-discord-replace-field]"),
+		"other",
+	);
+	await on.user.click(await drawn<HTMLElement>("[data-discord-replace-token]"));
+	await drawn('[data-discord-step="invite"]');
+	assert.match(
+		(await drawn<HTMLElement>("[data-discord-dropped]")).textContent ?? "",
+		/The old bot's channel session stays in Pi; it is no longer bridged/,
+	);
+});
+
+it("says nothing of dropped sessions for a new token of the same application", async () => {
+	const on = await opened(["read", "edit"], RUNNING, RUNNING);
+	await on.user.type(
+		await drawn<HTMLInputElement>("[data-discord-replace-field] input, input[data-discord-replace-field]"),
+		"reset",
+	);
+	await on.user.click(await drawn<HTMLElement>("[data-discord-replace-token]"));
+	await waitFor(() => assert.equal(calls(on, "setToken").length, 1));
+	await drawn('[data-discord-step="ready"]');
+	assert.equal(document.querySelector("[data-discord-dropped]"), null);
 });
