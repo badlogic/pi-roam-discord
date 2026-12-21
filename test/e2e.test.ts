@@ -18,12 +18,14 @@ import {
 	idOf,
 	type PiRoamPrincipal,
 	type Reference,
+	type SessionId,
 	ThingsList,
 	until,
 	uuidv7,
 	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, AgentKind, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
@@ -190,7 +192,7 @@ afterEach(async () => {
 });
 
 it("bridges a channel to a session of its own and a thread to a subagent of it", async () => {
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Hello from the channel."));
 	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
 	// The channel has its session now, shown on the bot.
@@ -203,7 +205,7 @@ it("bridges a channel to a session of its own and a thread to a subagent of it",
 	});
 	assert.ok(session);
 
-	discord.message(THREAD, "Ann", "A thread question");
+	discord.message(THREAD, "Ann", "A thread question", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Hello from the thread."));
 	// The subagent's "ready" and the main agent's "ok" stay in Pi.
 	assert.deepEqual(discord.posted, [
@@ -213,14 +215,14 @@ it("bridges a channel to a session of its own and a thread to a subagent of it",
 	assert.ok(discord.typing.includes(GENERAL));
 	assert.ok(discord.typing.includes(THREAD));
 	// The thread's next message goes to its subagent at once: the main agent hears nothing of it.
-	discord.message(THREAD, "Bob", "And another");
+	discord.message(THREAD, "Bob", "And another", "mention");
 	await discord.until((posted) => posted.some((post) => post.content === "Thread again."));
 	assert.deepEqual(discord.posted.at(-1), { channel: THREAD, content: "Thread again." });
 	assert.equal(discord.posted.length, 3);
 });
 
 it("takes no message of a channel switched off, nor a bot's", async () => {
-	discord.message(RANDOM, "Ann", "Anyone?");
+	discord.message(RANDOM, "Ann", "Anyone?", "mention");
 	discord.dispatch("MESSAGE_CREATE", {
 		id: "b1",
 		channel_id: GENERAL,
@@ -228,7 +230,7 @@ it("takes no message of a channel switched off, nor a bot's", async () => {
 		content: "beep",
 		author: { id: "other-bot", username: "otherbot", bot: true },
 	});
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
 	const channels = await asOwner(async (ctx) =>
@@ -248,7 +250,7 @@ it("takes no message of a channel switched off, nor a bot's", async () => {
 });
 
 it("posts no answer to people writing in Pi: their talk with the channel's session stays there", async () => {
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	const session = await asOwner(async (ctx) => {
 		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
@@ -268,7 +270,7 @@ it("posts no answer to people writing in Pi: their talk with the channel's sessi
 			within("the answer in Pi", ctx),
 		);
 	});
-	discord.message(GENERAL, "Ann", "Still there?");
+	discord.message(GENERAL, "Ann", "Still there?", "mention");
 	await discord.until((posted) => posted.length > 1);
 	assert.deepEqual(
 		discord.posted.map((post) => post.content),
@@ -277,7 +279,7 @@ it("posts no answer to people writing in Pi: their talk with the channel's sessi
 });
 
 it("starts a new session for a channel whose session was archived", async () => {
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	const sessionNow = () =>
 		asOwner(async (ctx) => {
@@ -287,7 +289,7 @@ it("starts a new session for a channel whose session was archived", async () => 
 		});
 	const first = await sessionNow();
 	await (await thingsStore(t.host, context)).setArchived({ parent: pi, workspace: first, archived: true }, context);
-	discord.message(GENERAL, "Ann", "Anyone home?");
+	discord.message(GENERAL, "Ann", "Anyone home?", "mention");
 	await discord.until((posted) => posted.length > 1);
 	// The new session's first answer: the script's first.
 	assert.deepEqual(
@@ -303,7 +305,7 @@ function onBot<T>(fn: (ref: Reference<typeof BotKind.contract>, ctx: Ctx<PiRoamP
 }
 
 it("starts over for another application's token: channels and links dropped, their sessions kept in Pi", async () => {
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	const session = await onBot(
 		async (ref, ctx) =>
@@ -344,7 +346,7 @@ it("starts over for another application's token: channels and links dropped, the
 });
 
 it("keeps everything for a new token of the same application (Reset Token)", async () => {
-	discord.message(GENERAL, "Ann", "Hi bot!");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	const before = await onBot(async (ref, ctx) =>
 		until(ref.channels!, (list) => list[0]?.session !== null, within("the session", ctx)),
@@ -358,7 +360,7 @@ it("keeps everything for a new token of the same application (Reset Token)", asy
 			within("its channels as they were", ctx),
 		);
 	});
-	discord.message(GENERAL, "Ann", "Still there?");
+	discord.message(GENERAL, "Ann", "Still there?", "mention");
 	await discord.until((posted) => posted.length > 1);
 	assert.deepEqual(
 		discord.posted.map((post) => post.channel),
@@ -372,6 +374,104 @@ it("lists no channel of a server the bot was removed from", async () => {
 		await until(ref.channels!, (list) => list.length === 0, within("the server gone", ctx));
 		assert.match(JSON.stringify(ref.status!.value), /connected/);
 	});
+});
+
+/** #general's session, once it has one. */
+function generalSession(): Promise<SessionId> {
+	return onBot(async (ref, ctx) => {
+		const list = await until(
+			ref.channels!,
+			(now) => now.some((channel) => channel.channel === GENERAL && channel.session !== null),
+			within("#general's session", ctx),
+		);
+		return list.find((channel) => channel.channel === GENERAL)!.session!;
+	});
+}
+
+/** The texts of the inputs of `session`'s main conversation, oldest first. */
+function inputsOf(session: SessionId): Promise<string[]> {
+	return asOwner(async (ctx) => {
+		const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
+		const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
+		const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
+		const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
+		const feed = await ctx.get(AgentConversation, { session, conversation: main });
+		const view = (await until(
+			withTicks(feed, "read")!.view,
+			(now) => now !== null,
+			within("the view", ctx),
+		)) as ConversationView;
+		return view.entries.flatMap((entry) => {
+			if (inputAuthor(entry) === undefined) return [];
+			const message = entry.model?.[0];
+			if (message?.role !== "user" || typeof message.content === "string") return [];
+			return [message.content.map((part) => (part.type === "text" ? part.text : "")).join("")];
+		});
+	});
+}
+
+/** Whether `text` holds `parts` in this order. */
+function inOrder(text: string, parts: readonly string[]): boolean {
+	let at = -1;
+	for (const part of parts) {
+		const found = text.indexOf(part, at + 1);
+		if (found <= at) return false;
+		at = found;
+	}
+	return true;
+}
+
+it("starts no run for a message that doesn't mention the bot", async () => {
+	discord.message(GENERAL, "Ann", "Just chatting");
+	discord.message(GENERAL, "Bob", "Me too");
+	discord.message(GENERAL, "Ann", "Now you", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const inputs = await inputsOf(await generalSession());
+	assert.equal(inputs.length, 1, "one input: the mention's batch");
+	assert.deepEqual(
+		discord.posted.map((post) => post.content),
+		["Hello from the channel."],
+	);
+});
+
+it("sends the messages since the channel was switched on with the mention as one input, oldest first", async () => {
+	for (const [i, author] of ["Ann", "Bob", "Cy", "Bob", "Ann"].entries())
+		discord.message(GENERAL, author, `line ${i + 1}`);
+	discord.message(GENERAL, "Dee", "what do you think?", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const [input] = await inputsOf(await generalSession());
+	assert.ok(
+		inOrder(input!, [
+			"[#general: 6 messages",
+			"Ann (<@",
+			"): line 1",
+			"): line 2",
+			"Cy (<@",
+			"): line 3",
+			"): line 4",
+			"): line 5",
+			"Dee (<@",
+			"): what do you think?",
+		]),
+		input,
+	);
+	// The bot's mention is taken out of the text.
+	assert.equal(input!.includes(`<@${FAKE_APPLICATION}>`), false, input);
+});
+
+it("sends a second mention only what came after the first", async () => {
+	discord.message(GENERAL, "Ann", "early");
+	discord.message(GENERAL, "Ann", "first question", "mention");
+	await discord.until((posted) => posted.length > 0);
+	discord.message(GENERAL, "Bob", "later");
+	discord.message(GENERAL, "Bob", "second question", "mention");
+	await discord.until((posted) => posted.length > 1);
+	const inputs = await inputsOf(await generalSession());
+	assert.equal(inputs.length, 2);
+	assert.ok(inOrder(inputs[1]!, ["since you were last mentioned", "): later", "): second question"]), inputs[1]);
+	// Nothing of the first batch, nor the bot's own answer.
+	for (const old of ["early", "first question", "Hello from the channel."])
+		assert.equal(inputs[1]!.includes(old), false, `${old} in ${inputs[1]}`);
 });
 
 it("says Discord refused the token", async () => {

@@ -5,6 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type WebSocket, WebSocketServer } from "ws";
+import { snowflakeAt } from "../discord/inbound.ts";
 
 /** The application id the stand-in's READY names. */
 export const FAKE_APPLICATION = "112233445566778899";
@@ -102,17 +103,40 @@ export class FakeDiscord {
 	}
 
 	/** A message by `author` in `channel`, as Discord sends it. */
-	message(channel: string, author: string, content: string): void {
-		this.dispatch("MESSAGE_CREATE", {
-			id: String(Date.now()) + String(this.#seq),
+	message(channel: string, author: string, content: string, mention?: "mention"): string {
+		const bot = { id: FAKE_APPLICATION, username: "pibot", global_name: "Pi Bot", bot: true };
+		const message = {
+			id: this.#nextId(),
 			channel_id: channel,
 			guild_id: this.#options.guild.id,
 			type: 0,
-			content,
-			author: { id: `user-${author}`, username: author.toLowerCase(), global_name: author },
-			mentions: [],
+			content: mention === undefined ? content : `<@${FAKE_APPLICATION}> ${content}`,
+			author: {
+				id: `1${author.length}${author.charCodeAt(0)}`,
+				username: author.toLowerCase(),
+				global_name: author,
+			},
+			mentions: mention === undefined ? [] : [bot],
 			attachments: [],
-		});
+		};
+		this.#keep(message);
+		this.dispatch("MESSAGE_CREATE", message);
+		return message.id;
+	}
+
+	/** Each channel's messages as written, oldest first (what its history answers). */
+	readonly #history = new Map<string, { readonly id: string; readonly channel_id: string }[]>();
+	#lastId = 0n;
+
+	/** A new message's id: a snowflake of now, later than every one before. */
+	#nextId(): string {
+		const now = BigInt(snowflakeAt(Date.now()));
+		this.#lastId = now > this.#lastId ? now : this.#lastId + 1n;
+		return String(this.#lastId);
+	}
+
+	#keep(message: { readonly id: string; readonly channel_id: string }): void {
+		this.#history.set(message.channel_id, [...(this.#history.get(message.channel_id) ?? []), message]);
 	}
 
 	/** Resolves once `done` holds for what was posted (checked at each post). */
@@ -184,7 +208,8 @@ export class FakeDiscord {
 		const tokens = [this.#options.token, ...(this.#options.others ?? []).map((each) => each.token)];
 		if (!tokens.some((token) => request.headers.authorization === `Bot ${token}`))
 			return json(401, { message: "401: Unauthorized" });
-		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(request.url ?? "");
+		const url = new URL(request.url ?? "/", "http://fake");
+		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(url.pathname);
 		if (match === null) return json(404, { message: "Unknown route" });
 		const [, channel, what] = match;
 		if (what === undefined && request.method === "GET") {
@@ -197,9 +222,25 @@ export class FakeDiscord {
 			response.writeHead(204).end();
 			return;
 		}
+		if (what === "/messages" && request.method === "GET") {
+			const before = BigInt(url.searchParams.get("before") ?? String(this.#lastId + 1n));
+			const limit = Number(url.searchParams.get("limit") ?? "50");
+			const older = (this.#history.get(channel!) ?? []).filter((each) => BigInt(each.id) < before);
+			return json(200, older.reverse().slice(0, limit));
+		}
 		if (what === "/messages" && request.method === "POST") {
-			this.posted.push({ channel: channel!, content: (body as { content: string }).content });
-			json(200, { id: String(this.posted.length) });
+			const content = (body as { content: string }).content;
+			this.posted.push({ channel: channel!, content });
+			// The bot's answer is a message of the channel too.
+			const id = this.#nextId();
+			this.#keep({
+				id,
+				channel_id: channel!,
+				type: 0,
+				content,
+				author: { id: FAKE_APPLICATION, username: "pibot", global_name: "Pi Bot", bot: true },
+			} as { id: string; channel_id: string });
+			json(200, { id });
 			for (const check of [...this.#waiters]) check();
 			return;
 		}

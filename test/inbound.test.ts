@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { type DiscordMessage, inbound } from "../discord/inbound.ts";
+import { batchLine, type DiscordMessage, inbound, later, snowflakeAt } from "../discord/inbound.ts";
 
 const ANN = { id: "11", username: "ann", global_name: "Ann" };
 
@@ -50,4 +50,23 @@ it("leaves out bots' messages, system messages and empty ones", () => {
 
 it("takes a reply as a message", () => {
 	assert.equal(inbound(message({ type: 19, content: "yes" }), names)?.text, "yes");
+});
+
+it("writes a batch line as Name (<@id>): text, a bot's marked, this bot's mentions (user and role) taken out", () => {
+	const roles = new Set(["777"]);
+	assert.equal(
+		batchLine(message({ content: "<@999> and <@&777> what now?" }), names, "999", roles),
+		"Ann (<@11>): and what now?",
+	);
+	assert.equal(
+		batchLine(message({ author: { id: "55", username: "helper", bot: true }, content: "beep" }), names, "999", roles),
+		"helper (bot, <@55>): beep",
+	);
+	assert.equal(batchLine(message({ type: 7 }), names, "999", roles), undefined);
+});
+
+it("orders snowflakes by time", () => {
+	const now = Date.now();
+	assert.ok(later(snowflakeAt(now + 1), snowflakeAt(now)));
+	assert.equal(later("100", "100"), false);
 });
