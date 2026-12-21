@@ -7,7 +7,7 @@
 // One server per case: each case's world is its own.
 
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
@@ -25,6 +25,7 @@ import {
 	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import type { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, AgentKind, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
@@ -44,8 +45,12 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { type BotId, BotKind, type ChannelId } from "../contract.ts";
 import { DiscordRelay } from "../own.ts";
 import { FAKE_APPLICATION, FakeDiscord } from "./fake-discord.ts";
+import { BoxKind } from "./plugins/box/contract.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
+
+/** The stand-in machine kind's plugin (a machine that is not This device). */
+const BOX = fileURLToPath(new URL("./plugins/box/", import.meta.url));
 
 /**
  * The plugin's own files in a folder of their own: the repository can't be a test server's plugin, as Pi Roam's
@@ -126,7 +131,7 @@ beforeEach(async () => {
 	process.env.PI_DISCORD_GATEWAY_URL = discord.gateway;
 	process.env.PI_DISCORD_API_URL = discord.api;
 	plugin = await pluginCopy();
-	t = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, context);
+	t = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER, BOX] }, context);
 	owner = await machineOwner(t, context);
 	pi = await t.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
 	const threads = await testModelProvider(
@@ -556,6 +561,53 @@ it("posts a file an agent sends to its channel, refused past the server's limit"
 		),
 		/at most 10 MiB/,
 	);
+});
+
+it("writes attachments through the connection of the session's machine, whatever its kind", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "discord-box-")));
+	process.env.DISCORD_BOX_ROOT = root;
+	try {
+		const box = await t.host.root(
+			async (ctx) =>
+				(
+					await makeThing(
+						await ctx.get(Things, {}),
+						BoxKind,
+						{ workspace: pi, name: "Box", input: {}, by: { kind: "person", person: owner.person } },
+						ctx,
+					)
+				).thing,
+			context,
+		);
+		// New sessions in Pi work in the box's folder.
+		const defaults = await until(
+			(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
+			(id) => id !== "",
+			within("Pi's session defaults", context),
+		);
+		await asOwner(async (ctx) => {
+			const ref = await ctx.get(SessionDefaultsKind.contract, {
+				workspace: pi,
+				thing: ids.thing(defaults, SessionDefaultsKind),
+			});
+			await withTicks(ref, "edit")!.setFields(
+				{ location: { kind: "folder", location: { machine: box as unknown as MachineId, folder: root } } },
+				ctx,
+			);
+		});
+		discord.message(GENERAL, "Ann", "a file", "mention", [
+			{ name: "data.txt", bytes: new TextEncoder().encode("boxed") },
+		]);
+		await discord.until((posted) => posted.length > 0);
+		const session = await generalSession();
+		const [input] = await inputsOf(session);
+		const path = /\[attachment: data\.txt, saved at ([^\]]+)\]/.exec(input!)?.[1];
+		assert.ok(path?.startsWith(join(root, "uploads", session)), input);
+		assert.equal(await readFile(path!, "utf8"), "boxed");
+	} finally {
+		delete process.env.DISCORD_BOX_ROOT;
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 it("says Discord refused the token", async () => {
