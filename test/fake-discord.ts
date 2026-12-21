@@ -27,11 +27,16 @@ export type FakeOptions = {
 	readonly channels: readonly FakeChannel[];
 	/** Channels it answers by REST only (threads the gateway didn't announce). */
 	readonly more?: readonly FakeChannel[];
+	/** Whether the bot is in the server from the start (`join` adds it later); left out, it is. */
+	readonly joined?: boolean;
 };
 
 /** Discord on localhost (see the file's head). */
 export class FakeDiscord {
 	readonly posted: Posted[] = [];
+	/** Whether an identify is refused for the Message Content intent (close 4014), as before it is switched on. */
+	refuseIntents = false;
+	#joined: boolean;
 	readonly typing: string[] = [];
 	readonly #options: FakeOptions;
 	readonly #http: Server;
@@ -42,6 +47,7 @@ export class FakeDiscord {
 
 	private constructor(options: FakeOptions) {
 		this.#options = options;
+		this.#joined = options.joined ?? true;
 		this.#http = createServer((request, response) => void this.#rest(request, response));
 		this.#ws = new WebSocketServer({ server: this.#http });
 		this.#ws.on("connection", (socket) => this.#connected(socket));
@@ -72,6 +78,17 @@ export class FakeDiscord {
 	/** Sends a dispatch to every open connection. */
 	dispatch(type: string, data: unknown): void {
 		for (const socket of this.#sockets) socket.send(JSON.stringify({ op: 0, s: ++this.#seq, t: type, d: data }));
+	}
+
+	/** The bot added to the server (its invite authorized): the gateway announces the server. */
+	join(): void {
+		this.#joined = true;
+		this.dispatch("GUILD_CREATE", this.#guildCreate());
+	}
+
+	#guildCreate(): unknown {
+		const { guild, channels } = this.#options;
+		return { id: guild.id, name: guild.name, channels, threads: [] };
 	}
 
 	/** A message by `author` in `channel`, as Discord sends it. */
@@ -122,6 +139,7 @@ export class FakeDiscord {
 			if (payload.op === 1) return socket.send(JSON.stringify({ op: 11 }));
 			if (payload.op !== 2 && payload.op !== 6) return;
 			if (payload.d.token !== this.#options.token) return socket.close(4004, "Authentication failed.");
+			if (this.refuseIntents) return socket.close(4014, "Disallowed intent(s).");
 			this.#sockets.add(socket);
 			socket.on("close", () => this.#sockets.delete(socket));
 			const send = (type: string, data: unknown) =>
@@ -132,8 +150,7 @@ export class FakeDiscord {
 				user: { id: "bot-1", username: "pibot", global_name: "Pi Bot", bot: true },
 				application: { id: FAKE_APPLICATION, flags: 0 },
 			});
-			const { guild, channels } = this.#options;
-			send("GUILD_CREATE", { id: guild.id, name: guild.name, channels, threads: [] });
+			if (this.#joined) send("GUILD_CREATE", this.#guildCreate());
 			this.#readied = Promise.resolve();
 			for (const resolve of this.#readyWaiters.splice(0)) resolve();
 		});

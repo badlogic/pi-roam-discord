@@ -13,16 +13,21 @@ channel; each thread in such a channel gets a subagent of that session, which an
 
 ## Set it up
 
-1. In the [Discord Developer Portal](https://discord.com/developers/applications): **New Application**, then **Bot**:
-   **Reset Token** and copy it; under **Privileged Gateway Intents** switch on **Message Content Intent**.
-2. Invite the bot to your server: **OAuth2 → URL Generator**, scope `bot`, permissions View Channels, Send Messages,
-   Send Messages in Threads, Read Message History; or open
-   `https://discord.com/oauth2/authorize?client_id=<application id>&scope=bot&permissions=274877975552`.
-3. In Pi, in the place the channels' sessions should live (a project: its folder and session defaults are theirs),
-   **+ New → Discord bot**. You need to be an Admin there.
-4. Open the bot's **Settings**, paste the token into **Bot token** and press **Save token**. The status line turns to
-   "Connected as …" and the bot's channels show under **Channels**.
-5. Switch on the channels to bridge.
+In Pi, in the place the channels' sessions should live (a project: its folder and session defaults are theirs),
+**+ New → Discord bot** (you need to be an Admin there), then open its **Settings**. The top of the page always shows
+the next step, with its button:
+
+1. **Set up your Discord bot:** the Discord Developer Portal (New Application, then Bot: Reset Token, copy it, switch on
+   Message Content Intent), and the field to paste the token and save it.
+2. **One more switch in Discord** (when Message Content Intent is off): a button to the bot's page in Discord. The bot
+   connects by itself once it is on (it tries again from 5 s, up to every minute).
+3. **Add the bot to a Discord server:** the invite button (the bot's application id filled in, the permissions View
+   Channels, Send Messages, Send Messages in Threads, Read Message History: `274877975552`). Pick a server where you have
+   Manage Server and press Authorize; its channels show up in Pi within seconds.
+4. **Switch on the channels the bot should answer in**, each with its server; then **All set**.
+
+The status line under the bot's name says how it stands ("Connected as Pi Bot · in 1 server"), a failure with a link
+to fix it in Discord.
 
 ## How it works
 

@@ -1,17 +1,19 @@
-// A Discord bot's Settings part and status line: how to set up a Discord bot (right above the token's field while none
-// is saved, folded away once one is: `setup-steps.tsx`), its token (saved or not; a field to paste one and Save, Remove),
-// its switch, and the channels it sees, each with its switch and a link to its session. Edit draws the fields and
-// switches; a reader sees the same rows read only. The token typed goes to the server once, on Save, and is never
-// shown again.
+// A Discord bot's Settings part and status line, one guided flow for someone who never made a Discord bot. On top, the
+// next step as a card driven by the bot's state, its action a button or a link (a new tab): set the bot up (the
+// Developer Portal, the token, its field), turn on the Message Content intent (then wait: the bot connects by itself),
+// a refused token, add the bot to a server (its invite link), switch on channels. Below, the channels it sees (each
+// with its server, its switch and its session's link) and the bot's own rows (its token, its switch). Edit draws the
+// cards, fields and switches; a reader sees the rows read only. The status line says how it stands ("Connected as Pi
+// Bot · in 2 servers"), a failure in plain words with its fix as a link. A token typed goes to the server once, on
+// Save, and is never shown again.
 
-import { Link, Text } from "@earendil-works/elanor-react";
+import { Button, ButtonLink, Card, Heading, Input, Link, List, Stack, Text } from "@earendil-works/elanor-react";
 import {
 	ActionRow,
 	ErrorLine,
 	InputRow,
 	RowHeading,
 	RowList,
-	RowNote,
 	SwitchRow,
 	type ThingSettingsProps,
 	useAction,
@@ -19,27 +21,63 @@ import {
 	useMessages,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { BotChannel, BotKind, BotStatus } from "./contract.ts";
-import { botPageUrl } from "./discord/invite.ts";
+import { botPageUrl, inviteUrl, isSnowflake, PORTAL_URL } from "./discord/invite.ts";
 import { messages } from "./messages.ts";
-import { SetupSteps } from "./setup-steps.tsx";
 
 /** What the Settings part reads (its registration's `read`, `web.tsx`). */
-export const SETTINGS_READ = ["token", "application", "enabled", "channels"] as const;
+export const SETTINGS_READ = ["status", "token", "application", "enabled", "channels"] as const;
 
 /** What the status line reads. */
-export const STATUS_READ = ["status", "application"] as const;
+export const STATUS_READ = ["status", "application", "channels"] as const;
+
+/** The plugin's translator, as `useMessages` gives it. */
+type T = ReturnType<typeof useBotMessages>["t"];
+
+/** `useMessages` for this plugin's catalog (named for its type). */
+function useBotMessages() {
+	return useMessages(messages);
+}
+
+/** A link opening in a new tab, as a button. */
+function Out({
+	href,
+	data,
+	children,
+	primary,
+}: {
+	href: string;
+	data: string;
+	children: ReactNode;
+	primary?: boolean;
+}) {
+	return (
+		<ButtonLink
+			data-discord-action={data}
+			hierarchy={primary === true ? "primary" : "secondary"}
+			href={href}
+			rel="noopener noreferrer"
+			target="_blank"
+		>
+			{children}
+		</ButtonLink>
+	);
+}
+
+/** The servers the bot is in, as its channels name them. */
+function serversOf(channels: readonly BotChannel[]): number {
+	return new Set(channels.flatMap((channel) => (channel.guild === "" ? [] : [channel.guild]))).size;
+}
 
 /** The bot's Settings part (see the file's head). */
 export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKind, typeof SETTINGS_READ>) {
-	const { token, application, enabled, channels } = held.data;
+	const { status, token, application, enabled, channels } = held.data;
 	const edit = readOnly ? undefined : held.can.edit;
 	const action = useAction(held);
 	const links = useLinks();
-	const { t } = useMessages(messages);
+	const { t } = useBotMessages();
 	const [typed, setTyped] = useState("");
-	const [setupOpen, setSetupOpen] = useState(false);
 	const save = () => {
 		const value = typed.trim();
 		if (edit === undefined || value === "") return;
@@ -50,50 +88,243 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 	};
 	const sessionHref = (channel: BotChannel) =>
 		channel.session === null ? undefined : links.href({ kind: "workspace", workspace: channel.session });
-	const steps = <SetupSteps application={application} typed={typed} />;
+	const connected = status.kind === "connected";
+	const invite = isSnowflake(application) ? inviteUrl(application) : undefined;
+	/** The token's field and Save, in a card. */
+	const tokenForm = (
+		<Stack direction="row" gap="xSmall" wrap="wrap">
+			<Input
+				aria-label={t("tokenPlaceholder")}
+				autoComplete="off"
+				data-discord-token-field=""
+				onChange={(event) => setTyped(event.currentTarget.value)}
+				onKeyDown={(event) => {
+					if (event.key === "Enter") save();
+				}}
+				placeholder={t("tokenPlaceholder")}
+				style={{ minWidth: "22em" }}
+				type="password"
+				value={typed}
+			/>
+			<Button
+				data-discord-save-token=""
+				disabled={typed.trim() === ""}
+				hierarchy="primary"
+				onClick={save}
+				pending={action.pending}
+			>
+				{t("saveToken")}
+			</Button>
+		</Stack>
+	);
+	const next = edit === undefined ? undefined : nextStep();
+	function nextStep(): { readonly step: string; readonly title: string; readonly body: ReactNode } | undefined {
+		if (edit === undefined) return undefined;
+		if (!token)
+			return {
+				step: "setup",
+				title: t("setupTitle"),
+				body: (
+					<>
+						<Text>{t("setupIntro")}</Text>
+						<List.Root render={<ol />}>
+							<List.Item>
+								<Stack align="start" gap="xSmall">
+									<Text>{t("setupStep1")}</Text>
+									<Out data="portal" href={PORTAL_URL}>
+										{t("openPortal")}
+									</Out>
+								</Stack>
+							</List.Item>
+							<List.Item>
+								<Text>{t("setupStep2")}</Text>
+							</List.Item>
+							<List.Item>
+								<Stack gap="xSmall">
+									<Text>{t("setupStep3")}</Text>
+									{tokenForm}
+								</Stack>
+							</List.Item>
+						</List.Root>
+					</>
+				),
+			};
+		if (!enabled)
+			return {
+				step: "off",
+				title: t("offTitle"),
+				body: (
+					<>
+						<Text>{t("offBody")}</Text>
+						<Button
+							data-discord-action="switch-on"
+							hierarchy="primary"
+							onClick={() => void action.run((ctx) => edit.setEnabled({ enabled: true }, ctx))}
+						>
+							{t("switchOn")}
+						</Button>
+					</>
+				),
+			};
+		if (status.kind === "failed" && status.why === "intents")
+			return {
+				step: "intents",
+				title: t("intentsTitle"),
+				body: (
+					<>
+						<Text>{t("intentsBody")}</Text>
+						<Out data="bot-page" href={botPageUrl(application)} primary>
+							{t("turnOnIntent")}
+						</Out>
+						<Text data-discord-waiting="">{t("intentsWaiting")}</Text>
+					</>
+				),
+			};
+		if (status.kind === "failed" && status.why === "token")
+			return {
+				step: "token",
+				title: t("tokenTitle"),
+				body: (
+					<>
+						<Text>{t("tokenBody")}</Text>
+						<Out data="bot-page" href={botPageUrl(application)}>
+							{t("openBotPage")}
+						</Out>
+						{tokenForm}
+					</>
+				),
+			};
+		if (status.kind === "failed")
+			return {
+				step: "other",
+				title: t("otherTitle"),
+				body: (
+					<>
+						<Text>{t("otherBody", status.detail)}</Text>
+						<Button
+							data-discord-action="try-again"
+							onClick={() =>
+								void action.run(async (ctx) => {
+									// Off and on: the bridge connects anew.
+									await edit.setEnabled({ enabled: false }, ctx);
+									await edit.setEnabled({ enabled: true }, ctx);
+								})
+							}
+						>
+							{t("tryAgain")}
+						</Button>
+					</>
+				),
+			};
+		if (!connected)
+			return { step: "connecting", title: t("connectingTitle"), body: <Text>{t("connectingBody")}</Text> };
+		if (channels.length === 0)
+			return {
+				step: "invite",
+				title: t("inviteTitle"),
+				body: (
+					<>
+						{invite !== undefined && (
+							<Out data="invite" href={invite} primary>
+								{t("invite")}
+							</Out>
+						)}
+						<List.Root render={<ol />}>
+							<List.Item>
+								<Text>{t("inviteStep1")}</Text>
+							</List.Item>
+							<List.Item>
+								<Text>{t("inviteStep2")}</Text>
+							</List.Item>
+							<List.Item>
+								<Text>{t("inviteStep3")}</Text>
+							</List.Item>
+						</List.Root>
+						<Text>{t("inviteNoServer")}</Text>
+					</>
+				),
+			};
+		const on = channels.filter((channel) => channel.on && channel.name !== "").map((channel) => `#${channel.name}`);
+		return on.length === 0
+			? { step: "channels", title: t("channelsTitle"), body: <Text>{t("channelsBody")}</Text> }
+			: { step: "ready", title: t("readyTitle"), body: <Text>{t("readyBody", on.join(", "))}</Text> };
+	}
 	return (
-		<>
-			{edit !== undefined &&
-				(token ? (
-					// Set up already: the steps out of the way, a press away.
-					<>
-						<RowList>
-							<ActionRow
-								data={{ "data-discord-setup-toggle": String(setupOpen) }}
-								label={t("setupTitle")}
-								onChoose={() => setSetupOpen(!setupOpen)}
-								plain
-							/>
-						</RowList>
-						{setupOpen && steps}
-					</>
-				) : (
-					<>
-						<RowHeading>{t("setupTitle")}</RowHeading>
-						{steps}
-					</>
-				))}
-			<RowList data={{ "data-discord-token": token ? "saved" : "none" }}>
-				<ValueRow label={t("token")} value={token ? t("tokenSaved") : t("tokenNone")} />
-				{edit !== undefined && (
-					<>
-						<InputRow
-							data={{ "data-discord-token-field": "" }}
-							description={t("tokenHint")}
-							label={t(token ? "saveToken" : "token")}
-							onChange={setTyped}
-							onSubmit={save}
-							placeholder={t("tokenPlaceholder")}
-							secret
-							value={typed}
-						/>
-						<ActionRow
-							data={{ "data-discord-save-token": "" }}
-							disabled={typed.trim() === "" || action.pending}
-							label={t("saveToken")}
-							onChoose={save}
-						/>
-						{token && (
+		<Stack align="stretch" gap="medium">
+			{next !== undefined && (
+				<Card data-discord-step={next.step}>
+					<Stack align="start" gap="small">
+						<Heading level={3} size={5}>
+							{next.title}
+						</Heading>
+						{next.body}
+					</Stack>
+				</Card>
+			)}
+			{channels.length > 0 && (
+				<div>
+					<RowHeading>{t("channels")}</RowHeading>
+					<RowList data={{ "data-discord-channels": String(channels.length) }}>
+						{channels.map((channel) => {
+							const href = sessionHref(channel);
+							return (
+								<SwitchRow
+									checked={channel.on}
+									data={{ "data-discord-channel": channel.channel, "data-on": String(channel.on) }}
+									description={
+										channel.guild === "" && channel.name === "" ? t("channelUnseen") : channel.guild
+									}
+									disabled={edit === undefined}
+									key={channel.channel}
+									label={channel.name === "" ? channel.channel : `#${channel.name}`}
+									{...(href === undefined ? {} : { href })}
+									{...(edit === undefined
+										? {}
+										: {
+												onChange: (on: boolean) =>
+													void action.overlap((ctx) =>
+														edit.switchChannel({ channel: channel.channel, on }, ctx),
+													),
+											})}
+								/>
+							);
+						})}
+					</RowList>
+				</div>
+			)}
+			{edit !== undefined && connected && channels.length > 0 && invite !== undefined && (
+				<Stack align="start">
+					<Out data="invite-another" href={invite}>
+						{t("inviteAnother")}
+					</Out>
+				</Stack>
+			)}
+			{/* Set up, the bot's own rows; before, the card holds all there is to do. */}
+			{token && (
+				<div>
+					<RowHeading>{t("bot")}</RowHeading>
+					<RowList data={{ "data-discord-token": token ? "saved" : "none" }}>
+						<ValueRow label={t("token")} value={token ? t("tokenSaved") : t("tokenNone")} />
+						{edit !== undefined && token && status.kind !== "failed" && (
+							<>
+								<InputRow
+									data={{ "data-discord-replace-field": "" }}
+									label={t("replaceToken")}
+									onChange={setTyped}
+									onSubmit={save}
+									placeholder={t("tokenPlaceholder")}
+									secret
+									value={typed}
+								/>
+								<ActionRow
+									data={{ "data-discord-replace-token": "" }}
+									disabled={typed.trim() === "" || action.pending}
+									label={t("saveToken")}
+									onChoose={save}
+								/>
+							</>
+						)}
+						{edit !== undefined && token && (
 							<ActionRow
 								danger
 								data={{ "data-discord-remove-token": "" }}
@@ -102,77 +333,45 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 								onChoose={() => void action.run((ctx) => edit.removeToken({}, ctx))}
 							/>
 						)}
-					</>
-				)}
-				<SwitchRow
-					checked={enabled}
-					data={{ "data-discord-enabled": String(enabled) }}
-					description={t("enabledHint")}
-					disabled={edit === undefined || action.pending}
-					label={t("enabled")}
-					{...(edit === undefined
-						? {}
-						: { onChange: (on: boolean) => void action.run((ctx) => edit.setEnabled({ enabled: on }, ctx)) })}
-				/>
-			</RowList>
-			<RowHeading>{t("channels")}</RowHeading>
-			<RowNote>{channels.length === 0 ? t("channelsNone") : t("channelsHint")}</RowNote>
-			{channels.length > 0 && (
-				<RowList data={{ "data-discord-channels": String(channels.length) }}>
-					{channels.map((channel) => {
-						const href = sessionHref(channel);
-						return (
-							<SwitchRow
-								checked={channel.on}
-								data={{ "data-discord-channel": channel.channel, "data-on": String(channel.on) }}
-								description={channel.guild === "" && channel.name === "" ? t("channelUnseen") : channel.guild}
-								disabled={edit === undefined}
-								key={channel.channel}
-								label={channel.name === "" ? channel.channel : `#${channel.name}`}
-								{...(href === undefined ? {} : { href })}
-								{...(edit === undefined
-									? {}
-									: {
-											onChange: (on: boolean) =>
-												void action.overlap((ctx) =>
-													edit.switchChannel({ channel: channel.channel, on }, ctx),
-												),
-										})}
-							/>
-						);
-					})}
-				</RowList>
+						<SwitchRow
+							checked={enabled}
+							data={{ "data-discord-enabled": String(enabled) }}
+							description={t("enabledHint")}
+							disabled={edit === undefined || action.pending}
+							label={t("enabled")}
+							{...(edit === undefined
+								? {}
+								: {
+										onChange: (on: boolean) =>
+											void action.run((ctx) => edit.setEnabled({ enabled: on }, ctx)),
+									})}
+						/>
+					</RowList>
+				</div>
 			)}
 			<ErrorLine text={action.error} />
-		</>
+		</Stack>
 	);
 }
 
-/** The bot's status line under its name (see `BotStatus`). */
+/** The bot's status line under its name (see `BotStatus`): a failure with its fix as a link. */
 export function BotStatusLine({ held }: ThingSettingsProps<typeof BotKind, typeof STATUS_READ>) {
 	const { t } = useBotMessages();
-	const { status, application } = held.data;
-	// What the person fixes in the Developer Portal: its words, and a link straight to the bot's page there.
-	const portal =
-		status.kind === "failed" && status.why !== "other"
-			? status.why === "token"
-				? { text: t("statusToken"), link: t("statusTokenLink") }
-				: { text: t("statusIntents"), link: t("statusIntentsLink") }
-			: undefined;
+	const { status, application, channels } = held.data;
+	const fix = status.kind === "failed" && status.why !== "other";
 	return (
 		<Text data-discord-status={status.kind}>
-			{portal === undefined ? (
-				statusText(status, t)
-			) : (
+			{statusText(status, channels, t)}
+			{fix && (
 				<>
-					{portal.text}{" "}
+					{" "}
 					<Link
 						data-discord-portal-fix=""
 						href={botPageUrl(application)}
 						rel="noopener noreferrer"
 						target="_blank"
 					>
-						{portal.link}
+						{t("statusFix")}
 					</Link>
 				</>
 			)}
@@ -180,16 +379,8 @@ export function BotStatusLine({ held }: ThingSettingsProps<typeof BotKind, typeo
 	);
 }
 
-/** The plugin's translator, as `useMessages` gives it. */
-type T = ReturnType<typeof useBotMessages>["t"];
-
-/** `useMessages` for this plugin's catalog (named for its type). */
-function useBotMessages() {
-	return useMessages(messages);
-}
-
-/** `status` in words. */
-function statusText(status: BotStatus, t: T): string {
+/** `status` in words (with the servers the bot is in, once connected). */
+function statusText(status: BotStatus, channels: readonly BotChannel[], t: T): string {
 	switch (status.kind) {
 		case "off":
 			return t("statusOff");
@@ -197,8 +388,10 @@ function statusText(status: BotStatus, t: T): string {
 			return t("statusNoToken");
 		case "connecting":
 			return t("statusConnecting");
-		case "connected":
-			return t("statusConnected", status.user);
+		case "connected": {
+			const servers = serversOf(channels);
+			return `${t("statusConnected", status.user)} · ${servers === 0 ? t("statusNoServer") : t("statusServers", servers)}`;
+		}
 		case "failed":
 			return status.why === "token"
 				? t("statusToken")
