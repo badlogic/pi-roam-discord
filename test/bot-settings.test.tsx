@@ -33,11 +33,14 @@ afterEach(() => page?.close(context));
  */
 async function opened(
 	ticks: string[],
-	saved: { readonly token: boolean; readonly application: string } = { token: false, application: "" },
+	saved: { readonly token: boolean; readonly application: string; readonly status?: BotStatus } = {
+		token: false,
+		application: "",
+	},
 ): Promise<PageStandIns> {
 	const token = standInValue<boolean>(saved.token);
 	const application = standInValue(saved.application);
-	const status = standInValue<BotStatus>({ kind: "connected", user: "Pi Bot" });
+	const status = standInValue<BotStatus>(saved.status ?? { kind: "connected", user: "Pi Bot" });
 	page = await pageStandIns(
 		{
 			builtIns: ["things", "transcript", "mentions", "preferences"],
@@ -185,4 +188,30 @@ it("shows a reader no setup steps", async () => {
 	await drawn('[data-discord-channel="102"]');
 	assert.equal(document.querySelector("[data-discord-setup]"), null);
 	assert.equal(document.querySelector("[data-discord-setup-toggle]"), null);
+});
+
+it("links the bot's page in the Developer Portal where its status asks for the intent or a new token", async () => {
+	await opened(["read", "edit"], {
+		token: true,
+		application: APP,
+		status: { kind: "failed", why: "intents", detail: "4014 Disallowed intent(s)." },
+	});
+	const link = await drawn<HTMLAnchorElement>("[data-discord-portal-fix]");
+	assert.deepEqual([link.href, link.target], [`https://discord.com/developers/applications/${APP}/bot`, "_blank"]);
+	assert.match(
+		document.querySelector("[data-discord-status]")?.textContent ?? "",
+		/Waiting for the Message Content intent/,
+	);
+});
+
+it("links the portal's applications when the bot's id is not known", async () => {
+	await opened(["read", "edit"], {
+		token: true,
+		application: "",
+		status: { kind: "failed", why: "token", detail: "4004 Authentication failed." },
+	});
+	assert.equal(
+		(await drawn<HTMLAnchorElement>("[data-discord-portal-fix]")).href,
+		"https://discord.com/developers/applications",
+	);
 });

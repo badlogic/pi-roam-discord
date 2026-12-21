@@ -198,9 +198,27 @@ it("fails for good on a refused token or intents, and connects no more", () => {
 	assert.equal(sockets.length, 1);
 });
 
-it("names missing intents as such", () => {
+it("waits for the intents: says so, and identifies anew from 5 s on, doubling, until Discord takes them", () => {
 	socket().drop(4014, "Disallowed intent(s).");
 	assert.deepEqual(statuses.at(-1), { kind: "failed", why: "intents", detail: "4014 Disallowed intent(s)." });
+	assert.deepEqual(
+		[...timers.timeouts.values()].map(({ ms }) => ms),
+		[5_000],
+	);
+	timers.runTimeouts();
+	assert.equal(sockets.length, 2);
+	// The status still says what is missing: no "connecting" between tries.
+	assert.equal(statuses.at(-1)?.kind, "failed");
+	socket().drop(4014, "Disallowed intent(s).");
+	assert.deepEqual(
+		[...timers.timeouts.values()].map(({ ms }) => ms),
+		[10_000],
+	);
+	timers.runTimeouts();
+	// Turned on: Discord takes the identify, and the bot is ready.
+	ready();
+	assert.equal(socket().sent[0]?.op, 2);
+	assert.equal(statuses.at(-1)?.kind, "ready");
 });
 
 it("closes on stop and connects no more", () => {

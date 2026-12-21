@@ -11,6 +11,11 @@ export const PORTAL_URL = "https://discord.com/developers/applications";
  */
 export const PERMISSIONS = String((1n << 10n) | (1n << 11n) | (1n << 16n) | (1n << 38n));
 
+/** The Developer Portal's Bot page of application `application` (its token, its intents); the list when unknown. */
+export function botPageUrl(application: string): string {
+	return isSnowflake(application) ? `${PORTAL_URL}/${application}/bot` : PORTAL_URL;
+}
+
 /** The link that adds application `application`'s bot to a server, asking for `PERMISSIONS`. */
 export function inviteUrl(application: string): string {
 	const query = new URLSearchParams({ client_id: application, scope: "bot", permissions: PERMISSIONS });

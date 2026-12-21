@@ -1,6 +1,8 @@
 // One bot's connection to Discord's gateway (API v10, JSON): hello, identify, heartbeats, resume after a drop, a new
-// session when Discord says the old one is gone, and a reconnect with a growing pause; a close code Discord gives for
-// a fault of ours (a bad token, intents not allowed) ends it for good. What it reads goes to `dispatch` (the event's
+// session when Discord says the old one is gone, and a reconnect with a growing pause. Intents Discord doesn't allow
+// yet (the Message Content intent off) are tried again from 5 s, doubling to a minute, so the bot connects once the
+// person turns it on, the status saying it waits for them meanwhile; any other fault of ours (a bad token) ends it for
+// good: a new token makes a new connection. What it reads goes to `dispatch` (the event's
 // name and data, as Discord sends them); how it stands to `status`. Nothing of Pi Roam's: a socket and timers are
 // handed in, so a test drives it with fakes.
 
@@ -65,6 +67,9 @@ const FATAL: Readonly<Record<number, "token" | "intents" | "other">> = {
 	4014: "intents",
 };
 
+/** The first pause before identifying again after Discord refused the intents (doubling to `BACKOFF_MAX_MS`). */
+const INTENTS_RETRY_MS = 5_000;
+
 /** Close codes after which the session can't be resumed: a new one is identified. */
 const NO_RESUME = new Set([4007, 4009]);
 
@@ -88,6 +93,8 @@ export class Gateway {
 	#session: string | undefined;
 	#resumeUrl: string | undefined;
 	#attempts = 0;
+	/** The tries since Discord last refused the intents (`INTENTS_RETRY_MS`, doubling). */
+	#intentTries = 0;
 	#stopped = false;
 
 	constructor(options: GatewayOptions) {
@@ -196,10 +203,12 @@ export class Gateway {
 			this.#session = ready.session_id;
 			this.#resumeUrl = ready.resume_gateway_url;
 			this.#attempts = 0;
+			this.#intentTries = 0;
 			if (ready.user !== undefined)
 				this.#options.status({ kind: "ready", user: ready.user, application: ready.application?.id });
 		} else if (type === "RESUMED") {
 			this.#attempts = 0;
+			this.#intentTries = 0;
 		}
 		this.#options.dispatch(type, data);
 	}
@@ -209,6 +218,18 @@ export class Gateway {
 		this.#socket = undefined;
 		if (this.#stopped) return;
 		const fatal = FATAL[code];
+		if (fatal === "intents") {
+			// The person turns the intent on in the Developer Portal: identify again now and then until Discord takes it,
+			// the status saying what is missing meanwhile.
+			this.#session = undefined;
+			this.#resumeUrl = undefined;
+			this.#seq = null;
+			this.#options.status({ kind: "failed", why: fatal, detail: `${code} ${reason}`.trim() });
+			const pause = Math.min(BACKOFF_MAX_MS, INTENTS_RETRY_MS * 2 ** this.#intentTries);
+			this.#intentTries++;
+			this.#schedule(pause, "", false);
+			return;
+		}
 		if (fatal !== undefined) {
 			this.#stopped = true;
 			this.#options.status({ kind: "failed", why: fatal, detail: `${code} ${reason}`.trim() });
@@ -232,9 +253,10 @@ export class Gateway {
 		this.#schedule(0, why);
 	}
 
-	#schedule(ms: number, why: string): void {
+	/** Connects again after `ms`, saying it connects (`announce`) or leaving the status as it is. */
+	#schedule(ms: number, why: string, announce = true): void {
 		if (this.#stopped) return;
-		this.#options.status({ kind: "connecting", detail: why });
+		if (announce) this.#options.status({ kind: "connecting", detail: why });
 		this.#options.timers.clearTimeout(this.#reconnect);
 		this.#reconnect = this.#options.timers.setTimeout(() => {
 			this.#reconnect = undefined;
