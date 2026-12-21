@@ -4,7 +4,7 @@
 // switches; a reader sees the same rows read only. The token typed goes to the server once, on Save, and is never
 // shown again.
 
-import { Collapsible, Text } from "@earendil-works/elanor-react";
+import { Text } from "@earendil-works/elanor-react";
 import {
 	ActionRow,
 	ErrorLine,
@@ -38,6 +38,7 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 	const links = useLinks();
 	const { t } = useMessages(messages);
 	const [typed, setTyped] = useState("");
+	const [setupOpen, setSetupOpen] = useState(false);
 	const save = () => {
 		const value = typed.trim();
 		if (edit === undefined || value === "") return;
@@ -54,10 +55,17 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 			{edit !== undefined &&
 				(token ? (
 					// Set up already: the steps out of the way, a press away.
-					<Collapsible.Root>
-						<Collapsible.Trigger data-discord-setup-toggle="">{t("setupTitle")}</Collapsible.Trigger>
-						<Collapsible.Panel>{steps}</Collapsible.Panel>
-					</Collapsible.Root>
+					<>
+						<RowList>
+							<ActionRow
+								data={{ "data-discord-setup-toggle": String(setupOpen) }}
+								label={t("setupTitle")}
+								onChoose={() => setSetupOpen(!setupOpen)}
+								plain
+							/>
+						</RowList>
+						{setupOpen && steps}
+					</>
 				) : (
 					<>
 						<RowHeading>{t("setupTitle")}</RowHeading>
