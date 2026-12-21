@@ -16,8 +16,8 @@ const THREAD_TYPES = new Set([10, 11, 12]);
 /** How often "typing…" is shown again while an agent works (Discord shows it for about 10 s). */
 const TYPING_EVERY_MS = 8_000;
 
-/** How long "typing…" is shown at most for one message. */
-const TYPING_MAX_MS = 10 * 60_000;
+/** How long "typing…" is shown at most for one message: a run not answered by then is given up on. */
+const TYPING_MAX_MS = 6 * 60 * 60_000;
 
 /** A server's role as the gateway names it (the fields read). */
 type Role = { readonly id: string; readonly tags?: { readonly bot_id?: string } };

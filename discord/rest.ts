@@ -48,14 +48,20 @@ export class Rest {
 		this.#options = options;
 	}
 
-	/** Posts `text` to channel `channel` as one message per chunk, in order; answers the messages' ids. */
-	async post(channel: string, text: string): Promise<string[]> {
+	/**
+	 * Posts `text` to channel `channel` as one message per chunk, in order, the first one a reply to message `replyTo`
+	 * when given (still posted when that message is gone); answers the messages' ids. The agent's `<@id>` pings that
+	 * user, never a role or @everyone.
+	 */
+	async post(channel: string, text: string, replyTo?: string): Promise<string[]> {
 		const ids: string[] = [];
-		for (const content of chunks(text, MESSAGE_MAX)) {
+		for (const [at, content] of chunks(text, MESSAGE_MAX).entries()) {
 			const answer = (await this.#call("POST", `/channels/${channel}/messages`, {
 				content,
-				// The agent's words never ping anyone: no @everyone, no role, no user.
-				allowed_mentions: { parse: [] },
+				allowed_mentions: { parse: ["users"], replied_user: true },
+				...(at === 0 && replyTo !== undefined
+					? { message_reference: { message_id: replyTo, fail_if_not_exists: false } }
+					: {}),
 			})) as { id?: string };
 			if (answer.id !== undefined) ids.push(answer.id);
 		}

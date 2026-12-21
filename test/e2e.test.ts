@@ -443,7 +443,7 @@ it("sends the messages since the channel was switched on with the mention as one
 	const [input] = await inputsOf(await generalSession());
 	assert.ok(
 		inOrder(input!, [
-			"[#general: 6 messages",
+			"[Discord #general (Test server): 6 messages",
 			"Ann (<@",
 			"): line 1",
 			"): line 2",

@@ -152,7 +152,14 @@ type Running = {
 	readonly awaiting: Map<ChannelId, EpochMs>;
 	/** The messages of each such thread waiting for its subagent. */
 	readonly pending: Map<ChannelId, Inbound[]>;
+	/** Per channel or thread, the newest mention delivered: its answer is posted as the reply to it. */
+	readonly mentions: Map<string, string>;
+	/** Per channel or thread, the runs bots started in a row since a person last wrote there (the loop guard). */
+	readonly botTurns: Map<string, { turns: number; noticed: boolean }>;
 };
+
+/** Runs bots may start in a row in one channel or thread before a person writes there. */
+const MAX_BOT_TURNS = 3;
 
 const OFF: BotStatus = { kind: "off" };
 const NO_TOKEN: BotStatus = { kind: "no-token" };
@@ -293,6 +300,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 
 		/** Message `message` of bot `bot` (see the file's head). */
 		const onMessage = async (bot: BotId, run: Running, message: DiscordMessage) => {
+			if (message.author === undefined || message.author.id === run.link.botId) return;
+			// A person's message, mention or not, ends the bots' streak where it was written.
+			if (message.author.bot !== true) run.botTurns.delete(message.channel_id);
 			// The bot answers only where it is mentioned: any other message starts nothing.
 			if (!run.link.mentionsBot(message)) return;
 			const ctx = await live;
@@ -300,13 +310,18 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			if (place === undefined) return;
 			const channel = place.kind === "channel" ? place.channel : place.parent;
 			if (byChannel.get(channelKey(bot, channel.id))?.on !== true) return;
-			const mentioner = inbound(message, (id) => run.link.nameOf(id));
-			if (mentioner === undefined) return;
+			// Read as a person's: another bot may wake this one too, within the loop guard.
+			const mentioner = inbound({ ...message, author: { ...message.author, bot: false } }, (id) =>
+				run.link.nameOf(id),
+			);
+			if (mentioner === undefined || !botTurnAllowed(run, message)) return;
 			run.link.typing(message.channel_id);
 			// One at a time per channel: a second mention starts where the first one's batch ended.
 			await run.link.turn(channel.id, async () => {
 				const where = (place.kind === "channel" ? place.channel.id : place.thread.id) as ChannelId;
 				const input = await batchOf(bot, run, place, message, mentioner.author, ctx);
+				// Before it is sent: a quick answer finds what it replies to.
+				run.mentions.set(where, message.id);
 				const session = await sessionFor(bot, channel, ctx);
 				if (place.kind === "thread") await toThread(bot, run, session, place, input, ctx);
 				else {
@@ -315,6 +330,32 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				}
 				await self.tx(async (tx) => tx.put(cursors, { bot, channel: where, after: message.id }), ctx);
 			});
+		};
+
+		/**
+		 * Whether `message` may start a run: a person's always; a bot's while fewer than `MAX_BOT_TURNS` runs in a row there
+		 * were started by bots (two bots mentioning each other would talk forever). The first one refused gets a short
+		 * notice; a person writing there ends the streak.
+		 */
+		const botTurnAllowed = (run: Running, message: DiscordMessage): boolean => {
+			if (message.author?.bot !== true) return true;
+			const streak = run.botTurns.get(message.channel_id) ?? { turns: 0, noticed: false };
+			run.botTurns.set(message.channel_id, streak);
+			if (streak.turns < MAX_BOT_TURNS) {
+				streak.turns++;
+				return true;
+			}
+			if (!streak.noticed) {
+				streak.noticed = true;
+				void run.link.rest
+					.post(
+						message.channel_id,
+						`Not answering more bots here until a person writes (${MAX_BOT_TURNS} bot turns in a row).`,
+						message.id,
+					)
+					.catch(() => {});
+			}
+			return false;
 		};
 
 		/**
@@ -356,7 +397,12 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					const line = batchLine(each, names, run.link.botId, run.link.botRoles);
 					return line === undefined ? [] : [line];
 				});
-			const name = place.kind === "channel" ? `#${place.channel.name}` : `the thread "${place.thread.name}"`;
+			const server = place.kind === "channel" ? place.channel.guild : place.parent.guild;
+			const name =
+				(place.kind === "channel"
+					? `Discord #${place.channel.name}`
+					: `Discord thread "${place.thread.name}" in #${place.parent.name}`) +
+				(server === "" ? "" : ` (${server})`);
 			const since =
 				after === undefined
 					? place.kind === "thread"
@@ -412,8 +458,10 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const post = (run: Running, channel: string, text: string) =>
 			run.link.turn(`post:${channel}`, async () => {
 				run.link.stopTyping(channel);
+				const replyTo = run.mentions.get(channel);
+				run.mentions.delete(channel);
 				try {
-					await run.link.rest.post(channel, text);
+					await run.link.rest.post(channel, text, replyTo);
 				} catch (error) {
 					reportError(`discord: posting to channel ${channel}`, error, await live);
 				}
@@ -523,6 +571,8 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					secret: row.token,
 					awaiting: new Map(),
 					pending: new Map(),
+					mentions: new Map(),
+					botTurns: new Map(),
 				};
 				running.set(bot, run);
 				setStatus(bot, CONNECTING);
