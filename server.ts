@@ -18,7 +18,7 @@ import { type BotView, DiscordBridge } from "./own.server.ts";
 import { DiscordRelay } from "./own.ts";
 
 /** What a bot shows before the bridge has its row (a make under way). */
-const NONE: BotView = { status: { kind: "no-token" }, token: false, enabled: true, channels: [] };
+const NONE: BotView = { status: { kind: "no-token" }, token: false, application: "", enabled: true, channels: [] };
 
 const OWN_WORKER: Admission<Record<string, never>> = allow({});
 const NOT_OWN: Admission<never> = deny("discord: a session's own worker only");
@@ -55,6 +55,7 @@ export default defineFacet((host) => {
 			return {
 				status: () => self.derive([own()], ([now]) => now.status),
 				token: () => self.derive([own()], ([now]) => now.token),
+				application: () => self.derive([own()], ([now]) => now.application),
 				enabled: () => self.derive([own()], ([now]) => now.enabled),
 				channels: () => self.derive([own()], ([now]) => now.channels),
 				setToken: ({ token }, ctx) => bridge.setToken({ bot: thing, token }, ctx),

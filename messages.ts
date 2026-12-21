@@ -29,6 +29,20 @@ export const messages = discordPlugin.messages({
 		statusToken: "Discord refused the token",
 		statusIntents: "Turn on the Message Content intent for the bot in the Discord Developer Portal",
 		statusOther: (detail: string) => `Failed: ${detail}`,
+		setupTitle: "How to set up a Discord bot",
+		setupStep1Before: "Open the ",
+		setupPortal: "Discord Developer Portal",
+		setupStep1After: " and make a New Application.",
+		setupStep2:
+			"Under Bot, press Reset Token and copy the token: Discord shows it only once. On the same page, under Privileged Gateway Intents, turn on Message Content Intent: without it Discord refuses the connection.",
+		setupStep3: "Invite the bot to your server:",
+		setupInvite: "Open the invite link",
+		setupStep3NoId:
+			"Invite the bot to your server: for its invite link, paste the application's id (General Information → Application ID, or OAuth2 → Client ID) here, or paste the token below.",
+		applicationId: "Application ID",
+		setupPermissions:
+			"It adds the bot with the permissions to view channels, send messages, send messages in threads and read message history.",
+		setupStep4: "Paste the token below and press Save token; then switch on the channels to bridge.",
 	},
 	de: {
 		kindTitle: "Discord-Bot",
@@ -56,5 +70,20 @@ export const messages = discordPlugin.messages({
 		statusToken: "Discord hat das Token abgelehnt",
 		statusIntents: "Schalte für den Bot im Discord Developer Portal den Message Content Intent ein",
 		statusOther: (detail: string) => `Fehlgeschlagen: ${detail}`,
+		setupTitle: "So richtest du einen Discord-Bot ein",
+		setupStep1Before: "Öffne das ",
+		setupPortal: "Discord Developer Portal",
+		setupStep1After: " und lege eine New Application an.",
+		setupStep2:
+			"Unter Bot: Reset Token drücken und das Token kopieren: Discord zeigt es nur einmal. Auf derselben Seite unter Privileged Gateway Intents den Message Content Intent einschalten: Ohne ihn lehnt Discord die Verbindung ab.",
+		setupStep3: "Lade den Bot auf deinen Server ein:",
+		setupInvite: "Einladungslink öffnen",
+		setupStep3NoId:
+			"Lade den Bot auf deinen Server ein: Für seinen Einladungslink füge hier die ID der Anwendung ein (General Information → Application ID oder OAuth2 → Client ID) oder unten das Token.",
+		applicationId: "Application ID",
+		setupPermissions:
+			"Er fügt den Bot mit den Rechten hinzu, Kanäle zu sehen, Nachrichten zu senden, in Threads zu schreiben und den Verlauf zu lesen.",
+		setupStep4:
+			"Füge das Token unten ein und drücke Token speichern; dann schalte die Kanäle ein, die verbunden werden sollen.",
 	},
 });

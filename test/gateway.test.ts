@@ -124,18 +124,23 @@ function ready(): void {
 		op: 0,
 		s: 1,
 		t: "READY",
-		d: { session_id: "s1", resume_gateway_url: "wss://resume.test", user: { id: "9", username: "pibot" } },
+		d: {
+			session_id: "s1",
+			resume_gateway_url: "wss://resume.test",
+			user: { id: "9", username: "pibot" },
+			application: { id: "9", flags: 0 },
+		},
 	});
 }
 
-it("identifies with its token and intents after hello, and says ready as its user", () => {
+it("identifies with its token and intents after hello, and says ready as its user and application", () => {
 	assert.equal(socket().url, "wss://gateway.test/?v=10&encoding=json");
 	ready();
 	assert.deepEqual(socket().sent[0], {
 		op: 2,
 		d: { token: "t0k3n", intents: INTENTS, properties: { os: "linux", browser: "pi-roam", device: "pi-roam" } },
 	});
-	assert.deepEqual(statuses.at(-1), { kind: "ready", user: { id: "9", username: "pibot" } });
+	assert.deepEqual(statuses.at(-1), { kind: "ready", user: { id: "9", username: "pibot" }, application: "9" });
 	assert.equal(events[0]?.type, "READY");
 });
 

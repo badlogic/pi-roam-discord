@@ -39,7 +39,7 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { type BotId, BotKind, type ChannelId } from "../contract.ts";
-import { FakeDiscord } from "./fake-discord.ts";
+import { FAKE_APPLICATION, FakeDiscord } from "./fake-discord.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -151,6 +151,8 @@ beforeEach(async () => {
 		const edit = withTicks(ref, "edit")!;
 		await edit.setToken({ token: TOKEN }, ctx);
 		await until(ref.status!, (status) => status.kind === "connected", within("the bot connected", ctx));
+		// Its application's id, for its invite link: Discord's READY names it.
+		assert.equal(await until(ref.application!, (id) => id !== "", within("its application", ctx)), FAKE_APPLICATION);
 		const seen = await until(ref.channels!, (channels) => channels.length === 2, within("#general seen", ctx));
 		// Only text, announcement and forum channels are offered: the voice channel is not.
 		assert.deepEqual(

@@ -1,9 +1,10 @@
-// A Discord bot's Settings part and status line: its token (saved or not; a field to paste one and Save, Remove),
+// A Discord bot's Settings part and status line: how to set up a Discord bot (right above the token's field while none
+// is saved, folded away once one is: `setup-steps.tsx`), its token (saved or not; a field to paste one and Save, Remove),
 // its switch, and the channels it sees, each with its switch and a link to its session. Edit draws the fields and
 // switches; a reader sees the same rows read only. The token typed goes to the server once, on Save, and is never
 // shown again.
 
-import { Text } from "@earendil-works/elanor-react";
+import { Collapsible, Text } from "@earendil-works/elanor-react";
 import {
 	ActionRow,
 	ErrorLine,
@@ -21,16 +22,17 @@ import {
 import { useState } from "react";
 import type { BotChannel, BotKind, BotStatus } from "./contract.ts";
 import { messages } from "./messages.ts";
+import { SetupSteps } from "./setup-steps.tsx";
 
 /** What the Settings part reads (its registration's `read`, `web.tsx`). */
-export const SETTINGS_READ = ["token", "enabled", "channels"] as const;
+export const SETTINGS_READ = ["token", "application", "enabled", "channels"] as const;
 
 /** What the status line reads. */
 export const STATUS_READ = ["status"] as const;
 
 /** The bot's Settings part (see the file's head). */
 export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKind, typeof SETTINGS_READ>) {
-	const { token, enabled, channels } = held.data;
+	const { token, application, enabled, channels } = held.data;
 	const edit = readOnly ? undefined : held.can.edit;
 	const action = useAction(held);
 	const links = useLinks();
@@ -46,8 +48,22 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 	};
 	const sessionHref = (channel: BotChannel) =>
 		channel.session === null ? undefined : links.href({ kind: "workspace", workspace: channel.session });
+	const steps = <SetupSteps application={application} typed={typed} />;
 	return (
 		<>
+			{edit !== undefined &&
+				(token ? (
+					// Set up already: the steps out of the way, a press away.
+					<Collapsible.Root>
+						<Collapsible.Trigger data-discord-setup-toggle="">{t("setupTitle")}</Collapsible.Trigger>
+						<Collapsible.Panel>{steps}</Collapsible.Panel>
+					</Collapsible.Root>
+				) : (
+					<>
+						<RowHeading>{t("setupTitle")}</RowHeading>
+						{steps}
+					</>
+				))}
 			<RowList data={{ "data-discord-token": token ? "saved" : "none" }}>
 				<ValueRow label={t("token")} value={token ? t("tokenSaved") : t("tokenNone")} />
 				{edit !== undefined && (

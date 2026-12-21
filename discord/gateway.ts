@@ -26,7 +26,7 @@ export type GatewayTimers = {
 /** How the connection stands: connecting (`detail`: why the last one dropped), ready as `user`, or failed for good. */
 export type GatewayStatus =
 	| { readonly kind: "connecting"; readonly detail: string }
-	| { readonly kind: "ready"; readonly user: DiscordUser }
+	| { readonly kind: "ready"; readonly user: DiscordUser; readonly application: string | undefined }
 	| { readonly kind: "failed"; readonly why: "token" | "intents" | "other"; readonly detail: string };
 
 /** A Discord user as the gateway names one. */
@@ -187,11 +187,17 @@ export class Gateway {
 
 	#onDispatch(type: string, data: unknown): void {
 		if (type === "READY") {
-			const ready = data as { session_id?: string; resume_gateway_url?: string; user?: DiscordUser };
+			const ready = data as {
+				session_id?: string;
+				resume_gateway_url?: string;
+				user?: DiscordUser;
+				application?: { id?: string };
+			};
 			this.#session = ready.session_id;
 			this.#resumeUrl = ready.resume_gateway_url;
 			this.#attempts = 0;
-			if (ready.user !== undefined) this.#options.status({ kind: "ready", user: ready.user });
+			if (ready.user !== undefined)
+				this.#options.status({ kind: "ready", user: ready.user, application: ready.application?.id });
 		} else if (type === "RESUMED") {
 			this.#attempts = 0;
 		}

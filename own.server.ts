@@ -19,7 +19,13 @@ import { Bridge, RunReport } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
 
 /** One bot as its kind shows it (see `BotKind`'s state). */
-export const BotView = obj({ status: BotStatus, token: bool(), enabled: bool(), channels: arr(BotChannel) });
+export const BotView = obj({
+	status: BotStatus,
+	token: bool(),
+	application: str({ max: 32 }),
+	enabled: bool(),
+	channels: arr(BotChannel),
+});
 
 /** One bot as its kind shows it (see `BotView`). */
 export type BotView = Static<typeof BotView>;

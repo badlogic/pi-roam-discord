@@ -43,6 +43,7 @@ import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-r
 import { type BotChannel, BotId, type BotStatus, type ChannelId } from "./contract.ts";
 import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
 import { type DiscordMessage, type Inbound, inbound } from "./discord/inbound.ts";
+import { applicationOfToken, isSnowflake } from "./discord/invite.ts";
 import { type KnownChannel, Link, type Place } from "./discord/link.ts";
 import { API_URL } from "./discord/rest.ts";
 import { type BotView, DiscordBridge } from "./own.server.ts";
@@ -138,6 +139,15 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const runtime = self.registry(ServerRuntime);
 		const statuses = self.writable<Readonly<Record<string, BotStatus>>>({});
 		const seen = self.writable<Readonly<Record<string, readonly KnownChannel[]>>>({});
+		/** Each running bot's application id: its token's, then the one Discord's READY names. */
+		const applications = self.writable<Readonly<Record<string, string>>>({});
+		const setApplication = (bot: BotId, application: string | undefined) => {
+			if (applications.value[bot] === application) return;
+			const next = { ...applications.value };
+			if (application === undefined) delete next[bot];
+			else next[bot] = application;
+			applications.set(next);
+		};
 		const links = self.open(
 			async () => new Map<BotId, Running>(),
 			(running) => {
@@ -348,6 +358,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				run.link.stop();
 				running.delete(bot);
 				setStatus(bot, undefined);
+				setApplication(bot, undefined);
 			}
 			for (const [bot, row] of wanted) {
 				if (running.has(bot)) continue;
@@ -375,7 +386,14 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 						timers: GLOBAL_TIMERS,
 						events: {
 							status: (status) => {
-								if (links.value.get(bot) === run) setStatus(bot, statusOf(status));
+								if (links.value.get(bot) !== run) return;
+								setStatus(bot, statusOf(status));
+								if (
+									status.kind === "ready" &&
+									status.application !== undefined &&
+									isSnowflake(status.application)
+								)
+									setApplication(bot, status.application);
 							},
 							channels: (list) => {
 								if (links.value.get(bot) === run) seen.set({ ...seen.value, [bot]: list });
@@ -393,6 +411,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				};
 				running.set(bot, run);
 				setStatus(bot, CONNECTING);
+				setApplication(bot, applicationOfToken(token));
 				run.link.start();
 			}
 			// A bot gone or switched off shows no channels it saw.
@@ -417,8 +436,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		});
 
 		return {
-			bots: self.derive([botRows, channelRows, statuses, seen], ([rows, channelList, now, known]) =>
-				viewsOf(rows, channelList, now, known),
+			bots: self.derive(
+				[botRows, channelRows, statuses, seen, applications],
+				([rows, channelList, now, known, ids]) => viewsOf(rows, channelList, now, known, ids),
 			),
 			sessions: self.derive([channelRows, seen], ([rows, known]) => bridgesOf(rows, known)),
 			made: ({ bot, workspace, owner }, ctx) =>
@@ -520,12 +540,16 @@ function textOf(end: RunEnded): string {
 	return `⚠️ No answer (${end.reason}${end.detail === "" ? "" : `: ${end.detail}`})`;
 }
 
-/** Every bot's view (see `BotView`) from its row, its channel rows, its link's status and the channels it sees. */
+/**
+ * Every bot's view (see `BotView`) from its row, its channel rows, its link's status, the channels it sees and its
+ * application's id.
+ */
 function viewsOf(
 	rows: readonly { bot: BotId; token: string; enabled: boolean }[],
 	channelRows: readonly ChannelRow[],
 	statuses: Readonly<Record<string, BotStatus>>,
 	seen: Readonly<Record<string, readonly KnownChannel[]>>,
+	applications: Readonly<Record<string, string>>,
 ): Record<string, BotView> {
 	const views: Record<string, BotView> = {};
 	for (const row of rows) {
@@ -553,6 +577,7 @@ function viewsOf(
 		views[row.bot] = {
 			status: !row.enabled ? OFF : row.token === "" ? NO_TOKEN : (statuses[row.bot] ?? CONNECTING),
 			token: row.token !== "",
+			application: row.token === "" ? "" : (applications[row.bot] ?? ""),
 			enabled: row.enabled,
 			channels: channelsOf,
 		};

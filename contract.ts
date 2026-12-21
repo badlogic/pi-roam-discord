@@ -1,5 +1,6 @@
 // The Discord bot kind (`badlogic.discord.bot`): one Discord bot, bridged into the sessions of the workspace it was
-// made in. Its token lives in Pi's Secrets (only whether it has one is state); Edit (people only, Admin) sets and
+// made in. Its token lives in Pi's Secrets (only whether it has one is state, and its application's id once known, for
+// its invite link: `""` while not); Edit (people only, Admin) sets and
 // removes it, switches the bot on and off, and picks the channels it bridges among those it sees. Read shows how the
 // connection stands and the channels with their sessions. Data only: every facet imports it.
 
@@ -67,7 +68,13 @@ export const BotKind = discordPlugin.thing("bot", {
 	version: 1,
 	// A bot connects to Discord with a credential and starts sessions for its maker: an Admin of the place, a person.
 	make: { atLeast: admin, for: "people" },
-	state: { status: BotStatus, token: bool(), enabled: bool(), channels: arr(BotChannel) },
+	state: {
+		status: BotStatus,
+		token: bool(),
+		application: str({ max: 32 }),
+		enabled: bool(),
+		channels: arr(BotChannel),
+	},
 	methods: {
 		/** Keeps `token` as the bot's token in Secrets (replacing the one before) and connects with it. */
 		setToken: method(obj({ token: str({ min: 1, max: TOKEN_MAX }) })),
@@ -79,7 +86,11 @@ export const BotKind = discordPlugin.thing("bot", {
 		switchChannel: method(obj({ channel: ChannelId, on: bool() }), arr(ChannelId)),
 	},
 	ticks: {
-		read: { label: messages.message("tickRead"), gives: ["status", "token", "enabled", "channels"], atLeast: viewer },
+		read: {
+			label: messages.message("tickRead"),
+			gives: ["status", "token", "application", "enabled", "channels"],
+			atLeast: viewer,
+		},
 		edit: {
 			label: messages.message("tickEdit"),
 			for: "people",

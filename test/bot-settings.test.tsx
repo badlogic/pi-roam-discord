@@ -1,6 +1,8 @@
 // The bot's Settings part on page stand-ins: Edit pastes a token and saves it (the field empties, the token never
 // shows), switches a channel on, and links a channel's session; a reader sees the rows with no field and no switch
-// that turns; the status line says how the connection stands. Run with `npm run test:page`.
+// that turns; the status line says how the connection stands. The setup steps show above the token's field while none
+// is saved, their invite link from the application id pasted or the token typed, and fold away once one is, their
+// link then the bot's application's. Run with `npm run test:page`.
 
 import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
@@ -25,9 +27,16 @@ const CHANNELS: BotChannel[] = [
 let page: PageStandIns | undefined;
 afterEach(() => page?.close(context));
 
-/** The page with the bot in Pi, its reader holding `ticks`; every method taken and logged. */
-async function opened(ticks: string[]): Promise<PageStandIns> {
-	const token = standInValue<boolean>(false);
+/**
+ * The page with the bot in Pi, its reader holding `ticks`, its token saved or not and its application's id as given;
+ * every method taken and logged.
+ */
+async function opened(
+	ticks: string[],
+	saved: { readonly token: boolean; readonly application: string } = { token: false, application: "" },
+): Promise<PageStandIns> {
+	const token = standInValue<boolean>(saved.token);
+	const application = standInValue(saved.application);
 	const status = standInValue<BotStatus>({ kind: "connected", user: "Pi Bot" });
 	page = await pageStandIns(
 		{
@@ -43,6 +52,7 @@ async function opened(ticks: string[]): Promise<PageStandIns> {
 				standIn(BotKind, ({ self }) => ({
 					status: () => status.watch(self),
 					token: () => token.watch(self),
+					application: () => application.watch(self),
 					enabled: () => standInValue(true).watch(self),
 					channels: () => standInValue(CHANNELS).watch(self),
 					setToken: async () => {
@@ -122,4 +132,57 @@ it("shows a reader the rows with no field and no switch that turns", async () =>
 	const random = document.querySelector<HTMLElement>('[data-discord-channel="102"]')!;
 	await on.user.click(random);
 	assert.deepEqual(calls(on, "switchChannel"), []);
+});
+
+/** An element by selector, once drawn. */
+async function drawn<E extends Element>(selector: string): Promise<E> {
+	return waitFor(() => {
+		const found = document.querySelector<E>(selector);
+		assert.ok(found, selector);
+		return found;
+	});
+}
+
+const APP = "123456789012345678";
+const INVITE = `https://discord.com/oauth2/authorize?client_id=${APP}&scope=bot&permissions=274877975552`;
+
+it("shows the setup steps above the token's field while none is saved, the invite link once an id is known", async () => {
+	const on = await opened(["read", "edit"]);
+	const steps = await drawn<HTMLElement>("[data-discord-setup]");
+	const field = document.querySelector("[data-discord-token-field]")!;
+	assert.ok(steps.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING, "the steps above the field");
+	const portal = steps.querySelector<HTMLAnchorElement>("[data-discord-portal]")!;
+	assert.deepEqual([portal.href, portal.target], ["https://discord.com/developers/applications", "_blank"]);
+	assert.equal(steps.querySelectorAll("li").length, 4);
+	assert.match(steps.textContent ?? "", /Message Content Intent/);
+	// No id yet: a field for it; pasted, the invite link.
+	assert.equal(steps.querySelector("[data-discord-invite]"), null);
+	await on.user.type(steps.querySelector<HTMLInputElement>("[data-discord-application-field]")!, APP);
+	await waitFor(() => {
+		const invite = document.querySelector<HTMLAnchorElement>("[data-discord-invite]");
+		assert.deepEqual([invite?.href, invite?.target], [INVITE, "_blank"]);
+	});
+	assert.deepEqual(on.errors, []);
+});
+
+it("builds the invite link from the token being typed", async () => {
+	const on = await opened(["read", "edit"]);
+	const field = await drawn<HTMLInputElement>("[data-discord-token-field]");
+	await on.user.type(field, `${btoa(APP).replace(/=+$/, "")}.GxYzAb.secretpart`);
+	assert.equal((await drawn<HTMLAnchorElement>("[data-discord-invite]")).href, INVITE);
+});
+
+it("folds the steps away once a token is saved, their invite link the bot's application's", async () => {
+	const on = await opened(["read", "edit"], { token: true, application: APP });
+	const toggle = await drawn<HTMLElement>("[data-discord-setup-toggle]");
+	assert.equal(document.querySelector("[data-discord-setup]"), null);
+	await on.user.click(toggle);
+	assert.equal((await drawn<HTMLAnchorElement>("[data-discord-invite]")).href, INVITE);
+});
+
+it("shows a reader no setup steps", async () => {
+	await opened(["read"]);
+	await drawn('[data-discord-channel="102"]');
+	assert.equal(document.querySelector("[data-discord-setup]"), null);
+	assert.equal(document.querySelector("[data-discord-setup-toggle]"), null);
 });

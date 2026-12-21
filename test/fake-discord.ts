@@ -6,6 +6,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { type WebSocket, WebSocketServer } from "ws";
 
+/** The application id the stand-in's READY names. */
+export const FAKE_APPLICATION = "112233445566778899";
+
 /** A message the bridge posted: its channel and text. */
 export type Posted = { readonly channel: string; readonly content: string };
 
@@ -127,6 +130,7 @@ export class FakeDiscord {
 				session_id: "fake-session",
 				resume_gateway_url: this.gateway,
 				user: { id: "bot-1", username: "pibot", global_name: "Pi Bot", bot: true },
+				application: { id: FAKE_APPLICATION, flags: 0 },
 			});
 			const { guild, channels } = this.#options;
 			send("GUILD_CREATE", { id: guild.id, name: guild.name, channels, threads: [] });
