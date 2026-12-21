@@ -19,6 +19,9 @@ const TYPING_EVERY_MS = 8_000;
 /** How long "typing…" is shown at most for one message. */
 const TYPING_MAX_MS = 10 * 60_000;
 
+/** A server's role as the gateway names it (the fields read). */
+type Role = { readonly id: string; readonly tags?: { readonly bot_id?: string } };
+
 /** A channel a bot knows: its name, its server's name, its kind, and a thread's parent channel. */
 export type KnownChannel = {
 	readonly id: string;
@@ -66,6 +69,10 @@ export class Link {
 	readonly #typing = new Map<string, { readonly interval: unknown; readonly until: unknown }>();
 	readonly #turns = new Map<string, Promise<void>>();
 	#stopped = false;
+	/** The bot's own user id, once Discord's READY named it (`""` before). */
+	#botId = "";
+	/** The roles Discord made for the bot in its servers (a mention of one is a mention of the bot). */
+	readonly #botRoles = new Set<string>();
 
 	constructor(options: LinkOptions) {
 		this.#options = options;
@@ -95,6 +102,25 @@ export class Link {
 		this.#stopped = true;
 		this.#gateway.stop();
 		for (const channel of [...this.#typing.keys()]) this.stopTyping(channel);
+	}
+
+	/** The bot's own user id (`""` before READY named it). */
+	get botId(): string {
+		return this.#botId;
+	}
+
+	/** The bot's roles (its servers' roles Discord made for it). */
+	get botRoles(): ReadonlySet<string> {
+		return this.#botRoles;
+	}
+
+	/** Whether `message` mentions this bot: its user or its role; none does before READY named it. */
+	mentionsBot(message: DiscordMessage): boolean {
+		if (this.#botId === "") return false;
+		return (
+			(message.mentions ?? []).some((user) => user.id === this.#botId) ||
+			(message.mention_roles ?? []).some((role) => this.#botRoles.has(role))
+		);
 	}
 
 	/** Channel `id`'s name as known (`undefined`: not known). */
@@ -175,6 +201,9 @@ export class Link {
 	#dispatch(type: string, data: unknown): void {
 		// Trust boundary: the gateway's events, read for the fields named.
 		switch (type) {
+			case "READY":
+				this.#botId = (data as { user?: { id?: string } }).user?.id ?? "";
+				return;
 			case "GUILD_CREATE": {
 				const guild = data as {
 					id: string;
@@ -185,6 +214,7 @@ export class Link {
 				};
 				if (guild.unavailable === true) return;
 				this.#guilds.set(guild.id, guild.name ?? "");
+				for (const role of (data as { roles?: Role[] }).roles ?? []) this.#role(role);
 				for (const channel of [...(guild.channels ?? []), ...(guild.threads ?? [])])
 					this.#keep({ ...channel, guild_id: guild.id });
 				this.#publish();
@@ -223,10 +253,19 @@ export class Link {
 				for (const thread of sync.threads ?? []) this.#keep({ ...thread, guild_id: sync.guild_id });
 				return;
 			}
+			case "GUILD_ROLE_CREATE":
+			case "GUILD_ROLE_UPDATE":
+				this.#role((data as { role: Role }).role);
+				return;
 			case "MESSAGE_CREATE":
 				this.#options.events.message(data as DiscordMessage);
 				return;
 		}
+	}
+
+	/** Keeps `role` when Discord made it for this bot. */
+	#role(role: Role): void {
+		if (this.#botId !== "" && role.tags?.bot_id === this.#botId) this.#botRoles.add(role.id);
 	}
 
 	/** Tells the bridge the channels it may bridge now. */

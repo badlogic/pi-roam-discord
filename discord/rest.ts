@@ -4,6 +4,7 @@
 // pause are handed in, so a test drives it with fakes.
 
 import { chunks, MESSAGE_MAX } from "./chunks.ts";
+import { type DiscordMessage, later } from "./inbound.ts";
 
 /** Discord's API address. */
 export const API_URL = "https://discord.com/api/v10";
@@ -64,6 +65,13 @@ export class Rest {
 	/** Shows "typing…" in channel `channel` (for about 10 s). */
 	async typing(channel: string): Promise<void> {
 		await this.#call("POST", `/channels/${channel}/typing`, undefined);
+	}
+
+	/** Up to `limit` (at most 100) messages of channel `channel` before message `before`, newest first. */
+	async messagesBefore(channel: string, before: string, limit: number): Promise<DiscordMessage[]> {
+		const query = new URLSearchParams({ before, limit: String(Math.min(100, limit)) });
+		const page = (await this.#call("GET", `/channels/${channel}/messages?${query}`, undefined)) as DiscordMessage[];
+		return Array.isArray(page) ? [...page].sort((a, b) => (later(a.id, b.id) ? -1 : 1)) : [];
 	}
 
 	/** Channel `channel` as Discord answers it. */

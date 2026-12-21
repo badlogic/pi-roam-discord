@@ -174,8 +174,10 @@ function mainText({ channel, guild }: Bridge): string {
 			? "a Discord channel"
 			: `the Discord channel #${channel}${guild === "" ? "" : ` of the server "${guild}"`}`;
 	return (
-		`This session is ${where}, bridged by the Discord plugin. An input from the Discord plugin is a message a person ` +
-		"wrote there, its text starting with their name. Your final answer of each run is posted to the channel as you " +
+		`This session is ${where}, bridged by the Discord plugin. You are pulled in when someone mentions you there: an ` +
+		"input from the Discord plugin is what was written in the channel since you were last mentioned, oldest first, " +
+		"one `Name (<@id>): text` paragraph each (write <@id> to mention someone), its last one the message that mentions " +
+		"you. Your final answer of each run is posted to the channel as you " +
 		"write it, unless the run only answered people writing in Pi: write Discord Markdown (no tables, no HTML); a long " +
 		"answer is split into messages of 2000 characters. Each thread of the channel has a subagent of its own, named " +
 		"discord-<thread id>, which the Discord plugin talks to directly: never message those subagents or repeat their " +
@@ -185,6 +187,8 @@ function mainText({ channel, guild }: Bridge): string {
 
 /** What a thread's subagent is told (English, as above). */
 const THREAD_TEXT =
-	"You are the agent of a Discord thread, bridged by the Discord plugin. An input from the Discord plugin is a message " +
-	"a person wrote in the thread, its text starting with their name. Your final answer to each is posted to the thread " +
+	"You are the agent of a Discord thread, bridged by the Discord plugin. You are pulled in when someone mentions you " +
+	"there: an input from the Discord plugin is what was written in the thread since you were last mentioned, oldest " +
+	"first, one `Name (<@id>): text` paragraph each, its last one the message that mentions you. Your final answer to " +
+	"each is posted to the thread " +
 	"as you write it: write Discord Markdown (no tables, no HTML); a long answer is split into messages of 2000 characters.";

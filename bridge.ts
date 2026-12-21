@@ -47,7 +47,7 @@ import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { type BotChannel, BotId, type BotStatus, type ChannelId } from "./contract.ts";
 import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
-import { type DiscordMessage, type Inbound, inbound } from "./discord/inbound.ts";
+import { batchLine, type DiscordMessage, type Inbound, inbound, later, snowflakeAt } from "./discord/inbound.ts";
 import { applicationOfToken, isSnowflake } from "./discord/invite.ts";
 import { type KnownChannel, Link, type Place } from "./discord/link.ts";
 import { API_URL } from "./discord/rest.ts";
@@ -118,6 +118,22 @@ const Apps = discordPlugin.table("apps", {
 	key: ["bot"],
 });
 
+/**
+ * One row per channel or thread a bot answers in: the message its last batch ended with (the mention it answered), or
+ * where it started listening (a channel switched on). The next batch is what was written after it.
+ */
+const Cursors = discordPlugin.table("cursors", {
+	version: 1,
+	columns: { bot: BotId, channel: ChannelColumn, after: str() },
+	key: ["bot", "channel"],
+});
+
+/** The most messages a batch holds: the newest, the earlier ones left out (said in its header). */
+const BATCH_MAX = 200;
+
+/** How many messages a channel's first batch holds when it has no cursor (switched on before cursors were kept). */
+const FIRST_BATCH = 50;
+
 /** A channel row as the bridge keeps it in memory. */
 type ChannelRow = {
 	readonly bot: BotId;
@@ -148,6 +164,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const channels = self.table(Channels);
 		const threads = self.table(Threads);
 		const apps = self.table(Apps);
+		const cursors = self.table(Cursors);
 		/**
 		 * Bot `bot`'s rows taken for application `application` in `tx`: one of another application (or of none recorded,
 		 * rows from before the application was kept) drops its channels and threads (their sessions stay in Pi, no longer
@@ -158,6 +175,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			if (now?.application === application) return false;
 			tx.deleteWhere(channels, (row) => eq(row.bot, bot));
 			tx.deleteWhere(threads, (row) => eq(row.bot, bot));
+			tx.deleteWhere(cursors, (row) => eq(row.bot, bot));
 			tx.put(apps, { bot, application });
 			return true;
 		};
@@ -265,7 +283,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 
 		/** A Discord user's message as the session's input. */
 		const fromDiscord = (message: Inbound) => ({
-			text: `${message.author}: ${message.text}`,
+			text: message.text,
 			author: { kind: "plugin", plugin: discordPlugin.name, name: authorName(message.author) } as const,
 			requestId: `discord:${message.id}`,
 			// A message written while the agent works reaches it at its next step.
@@ -274,19 +292,78 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 
 		/** Message `message` of bot `bot` (see the file's head). */
 		const onMessage = async (bot: BotId, run: Running, message: DiscordMessage) => {
+			// The bot answers only where it is mentioned: any other message starts nothing.
+			if (!run.link.mentionsBot(message)) return;
 			const ctx = await live;
 			const place = await run.link.placeOf(message.channel_id);
 			if (place === undefined) return;
 			const channel = place.kind === "channel" ? place.channel : place.parent;
 			if (byChannel.get(channelKey(bot, channel.id))?.on !== true) return;
-			const input = inbound(message, (id) => run.link.nameOf(id));
-			if (input === undefined) return;
+			const mentioner = inbound(message, (id) => run.link.nameOf(id));
+			if (mentioner === undefined) return;
+			run.link.typing(message.channel_id);
+			// One at a time per channel: a second mention starts where the first one's batch ended.
 			await run.link.turn(channel.id, async () => {
+				const where = (place.kind === "channel" ? place.channel.id : place.thread.id) as ChannelId;
+				const input = await batchOf(bot, run, place, message, mentioner.author, ctx);
 				const session = await sessionFor(bot, channel, ctx);
-				if (place.kind === "thread") return toThread(bot, run, session, place, input, ctx);
-				await send(session, undefined, fromDiscord(input), ctx);
-				run.link.typing(channel.id);
+				if (place.kind === "thread") await toThread(bot, run, session, place, input, ctx);
+				else {
+					await send(session, undefined, fromDiscord(input), ctx);
+					run.link.typing(channel.id);
+				}
+				await self.tx(async (tx) => tx.put(cursors, { bot, channel: where, after: message.id }), ctx);
 			});
+		};
+
+		/**
+		 * The batch mention `mention` (by `author`) of `place` sends: every message there after its cursor up to the mention
+		 * (a thread without one from its start, a channel without one its last `FIRST_BATCH`), the newest `BATCH_MAX`,
+		 * oldest first, one `Name (<@id>): text` line each, the bot's own messages left out, under a header.
+		 */
+		const batchOf = async (
+			bot: BotId,
+			run: Running,
+			place: Place,
+			mention: DiscordMessage,
+			author: string,
+			ctx: Ctx<PiRoamPrincipal>,
+		): Promise<Inbound> => {
+			const where = place.kind === "channel" ? place.channel : place.thread;
+			const after = (await self.tx((tx) => tx.get(cursors, { bot, channel: where.id as ChannelId }), ctx))?.after;
+			const most = after === undefined && place.kind === "channel" ? FIRST_BATCH : BATCH_MAX;
+			const earlier: DiscordMessage[] = [];
+			let before = mention.id;
+			let cut = false;
+			for (;;) {
+				const page = await run.link.rest.messagesBefore(where.id, before, 100);
+				const fresh = after === undefined ? page : page.filter((each) => later(each.id, after));
+				earlier.push(...fresh);
+				if (earlier.length >= most) {
+					// More than kept, or the cursor not reached yet: earlier ones are left out.
+					cut = earlier.length > most || fresh.length === page.length;
+					break;
+				}
+				if (fresh.length < page.length || page.length < 100) break;
+				before = page.at(-1)!.id;
+			}
+			const kept = earlier.slice(0, most).reverse();
+			const names = (id: string) => run.link.nameOf(id);
+			const lines = [...kept, mention]
+				.filter((each) => each.author?.id !== run.link.botId)
+				.flatMap((each) => {
+					const line = batchLine(each, names, run.link.botId, run.link.botRoles);
+					return line === undefined ? [] : [line];
+				});
+			const name = place.kind === "channel" ? `#${place.channel.name}` : `the thread "${place.thread.name}"`;
+			const since =
+				after === undefined
+					? place.kind === "thread"
+						? "since the thread started"
+						: "the newest ones"
+					: "since you were last mentioned there";
+			const header = `[${name}: ${lines.length} message${lines.length === 1 ? "" : "s"} ${since}${cut ? ", earlier ones left out" : ""}; the last one mentions you]`;
+			return { id: mention.id, channel: mention.channel_id, author, text: [header, ...lines].join("\n\n") };
 		};
 
 		/** Message `input` of thread `place` to its subagent of `session`, asking for one first if it has none. */
@@ -540,6 +617,8 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					const row = all.items.find((each) => each.channel === channel);
 					if (row === undefined) tx.put(channels, { bot, channel, on });
 					else if (row.on !== on) tx.update(channels, { bot, channel }, { on });
+					// Switched on, the channel's first batch starts now: nothing said before reaches the agent.
+					if (on && row?.on !== true) tx.put(cursors, { bot, channel, after: snowflakeAt(Date.now()) });
 					const others = all.items
 						.filter((each) => each.on && each.channel !== channel)
 						.map((each) => each.channel);
@@ -550,6 +629,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					tx.delete(bots, { bot });
 					tx.deleteWhere(channels, (row) => eq(row.bot, bot));
 					tx.deleteWhere(threads, (row) => eq(row.bot, bot));
+					tx.deleteWhere(cursors, (row) => eq(row.bot, bot));
 					tx.delete(apps, { bot });
 					return null;
 				}, ctx),

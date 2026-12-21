@@ -22,6 +22,7 @@ export type DiscordMessage = {
 		readonly global_name?: string | null;
 		readonly member?: { readonly nick?: string | null };
 	}[];
+	readonly mention_roles?: readonly string[];
 	readonly attachments?: readonly { readonly filename: string; readonly url: string; readonly size?: number }[];
 	readonly sticker_items?: readonly { readonly name: string }[];
 };
@@ -64,4 +65,38 @@ export function inbound(message: DiscordMessage, channelName: (id: string) => st
 		author: message.member?.nick ?? author.global_name ?? author.username,
 		text,
 	};
+}
+
+/**
+ * `message` as one line of a batch, `Name (<@id>): text` (a bot's `Name (bot, <@id>)`, so the agent can mention them),
+ * this bot's mentions (`botId`, its roles `botRoles`) taken out of the text; `undefined` for a system message or one
+ * with nothing to read. Channel names through `channelName`.
+ */
+export function batchLine(
+	message: DiscordMessage,
+	channelName: (id: string) => string | undefined,
+	botId: string,
+	botRoles: ReadonlySet<string>,
+): string | undefined {
+	const author = message.author;
+	if (author === undefined || !PEOPLE_TYPES.has(message.type ?? 0)) return undefined;
+	const stripped = (message.content ?? "")
+		.replace(/<@!?([0-9]+)>/g, (whole, id: string) => (id === botId ? "" : whole))
+		.replace(/<@&([0-9]+)>/g, (whole, id: string) => (botRoles.has(id) ? "" : whole))
+		.replace(/[ \t]{2,}/g, " ")
+		.trim();
+	// Read as people's messages are (mentions as names, attachments as addresses); bots' too, here.
+	const read = inbound({ ...message, content: stripped, author: { ...author, bot: false } }, channelName);
+	if (read === undefined) return undefined;
+	return `${read.author} (${author.bot === true ? "bot, " : ""}<@${author.id}>): ${read.text}`;
+}
+
+/** Whether `a` is a later message (or channel) than `b`, by their ids (snowflakes grow with time). */
+export function later(a: string, b: string): boolean {
+	return BigInt(a) > BigInt(b);
+}
+
+/** The id Discord would give a message made at `ms` (a snowflake: its milliseconds since 2015 in its top bits). */
+export function snowflakeAt(ms: number): string {
+	return String((BigInt(ms) - 1_420_070_400_000n) << 22n);
 }
