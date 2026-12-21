@@ -509,6 +509,25 @@ it("downloads a mention's attachments into the session's machine, their paths in
 	assert.equal(await readFile(path, "utf8"), "hello from a file");
 });
 
+it("catches up on a mention it missed while offline, with what came before it", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	await onBot(async (ref, ctx) => {
+		await withTicks(ref, "edit")!.setEnabled({ enabled: false }, ctx);
+		await until(ref.status!, (status) => status.kind === "off", within("the bot off", ctx));
+	});
+	// Written while the bot is offline: nobody hears it now.
+	discord.message(GENERAL, "Bob", "while you were away");
+	discord.message(GENERAL, "Bob", "are you there?", "mention");
+	await onBot(async (ref, ctx) => {
+		await withTicks(ref, "edit")!.setEnabled({ enabled: true }, ctx);
+	});
+	await discord.until((posted) => posted.length > 1);
+	const inputs = await inputsOf(await generalSession());
+	assert.equal(inputs.length, 2);
+	assert.ok(inOrder(inputs[1]!, ["): while you were away", "): are you there?"]), inputs[1]);
+});
+
 it("says Discord refused the token", async () => {
 	await asOwner(async (ctx) => {
 		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });

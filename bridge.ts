@@ -138,6 +138,9 @@ const Cursors = discordPlugin.table("cursors", {
 /** The most messages a batch holds: the newest, the earlier ones left out (said in its header). */
 const BATCH_MAX = 200;
 
+/** How many pages of 100 messages a catch-up reads at most per channel or thread, looking for a missed mention. */
+const CATCH_UP_PAGES = 5;
+
 /** How many messages a channel's first batch holds when it has no cursor (switched on before cursors were kept). */
 const FIRST_BATCH = 50;
 
@@ -306,6 +309,8 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 
 		/** Message `message` of bot `bot` (see the file's head). */
 		const onMessage = async (bot: BotId, run: Running, message: DiscordMessage) => {
+			// A link replaced (a new token, a switch off and on) hears nothing more: its successor does.
+			if (links.value.get(bot) !== run) return;
 			if (message.author === undefined || message.author.id === run.link.botId) return;
 			// A person's message, mention or not, ends the bots' streak where it was written.
 			if (message.author.bot !== true) run.botTurns.delete(message.channel_id);
@@ -329,6 +334,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			// One at a time per channel: a second mention starts where the first one's batch ended.
 			await run.link.turn(channel.id, async () => {
 				const where = (place.kind === "channel" ? place.channel.id : place.thread.id) as ChannelId;
+				// Delivered already (a catch-up, then the same mention again from a resumed gateway).
+				const at = (await self.tx((tx) => tx.get(cursors, { bot, channel: where }), ctx))?.after;
+				if (at !== undefined && !later(message.id, at)) return;
 				const session = await sessionFor(bot, channel, ctx);
 				const input = await batchOf(bot, run, place, message, mentioner.author, session, ctx);
 				// Before it is sent: a quick answer finds what it replies to.
@@ -340,6 +348,51 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				}
 				await self.tx(async (tx) => tx.put(cursors, { bot, channel: where, after: message.id }), ctx);
 			});
+		};
+
+		/**
+		 * What bot `bot` missed while it was offline: in each channel switched on and each thread it answers in, the newest
+		 * mention after the cursor (no command, none of its own) delivers, as if it had just arrived, with every message
+		 * before it in its batch. A place without a cursor, or with more than `CATCH_UP_PAGES` pages since, is skipped.
+		 */
+		const catchUp = async (bot: BotId, run: Running) => {
+			const ctx = await live;
+			const threadRows = await self.tx(
+				(tx) =>
+					tx.page(
+						threads,
+						query(Threads).where((row) => eq(row.bot, bot)),
+						CHANNELS_MAX,
+					),
+				ctx,
+			);
+			const places = [
+				...[...byChannel.values()].filter((row) => row.bot === bot && row.on).map((row) => row.channel),
+				...threadRows.items.map((row) => row.thread),
+			];
+			for (const place of places) {
+				if (links.value.get(bot) !== run) return;
+				try {
+					const after = (await self.tx((tx) => tx.get(cursors, { bot, channel: place }), ctx))?.after;
+					if (after === undefined) continue;
+					let from = snowflakeAt(Date.now() + 60_000);
+					let newest: DiscordMessage | undefined;
+					for (let page = 0; page < CATCH_UP_PAGES && newest === undefined; page++) {
+						const messages = await run.link.rest.messagesBefore(place, from, 100);
+						const fresh = messages.filter((each) => later(each.id, after));
+						newest = fresh.find(
+							(each) =>
+								each.author?.id !== run.link.botId && run.link.mentionsBot(each) && !isCommand(run, each),
+						);
+						if (fresh.length < messages.length || messages.length < 100) break;
+						from = messages.at(-1)!.id;
+					}
+					if (newest !== undefined) await onMessage(bot, run, { ...newest, channel_id: place });
+				} catch (error) {
+					// A channel or thread gone away skips only itself.
+					reportError(`discord: catching up in ${place}`, error, ctx);
+				}
+			}
 		};
 
 		/** How the bot is mentioned in a message's text: its user (both forms) and its roles. */
@@ -426,6 +479,35 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		};
 
 		/**
+		 * The messages of channel `id` before message `before` and after message `after` (none: no bound), the newest `most`
+		 * of them, oldest first; `cut` when earlier ones were left out.
+		 */
+		const collect = async (
+			run: Running,
+			id: string,
+			before: string,
+			after: string | undefined,
+			most: number,
+		): Promise<{ readonly messages: DiscordMessage[]; readonly cut: boolean }> => {
+			const earlier: DiscordMessage[] = [];
+			let from = before;
+			let cut = false;
+			for (;;) {
+				const page = await run.link.rest.messagesBefore(id, from, 100);
+				const fresh = after === undefined ? page : page.filter((each) => later(each.id, after));
+				earlier.push(...fresh);
+				if (earlier.length >= most) {
+					// More than kept, or the cursor not reached yet: earlier ones are left out.
+					cut = earlier.length > most || fresh.length === page.length;
+					break;
+				}
+				if (fresh.length < page.length || page.length < 100) break;
+				from = page.at(-1)!.id;
+			}
+			return { messages: earlier.slice(0, most).reverse(), cut };
+		};
+
+		/**
 		 * The batch mention `mention` (by `author`) of `place` sends: every message there after its cursor up to the mention
 		 * (a thread without one from its start, a channel without one its last `FIRST_BATCH`), the newest `BATCH_MAX`,
 		 * oldest first, one `Name (<@id>): text` line each, the bot's own messages left out, under a header.
@@ -440,33 +522,35 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			ctx: Ctx<PiRoamPrincipal>,
 		): Promise<Inbound> => {
 			const where = place.kind === "channel" ? place.channel : place.thread;
-			const after = (await self.tx((tx) => tx.get(cursors, { bot, channel: where.id as ChannelId }), ctx))?.after;
+			const cursorOf = async (id: string) =>
+				(await self.tx((tx) => tx.get(cursors, { bot, channel: id as ChannelId }), ctx))?.after;
+			const after = await cursorOf(where.id);
 			const most = after === undefined && place.kind === "channel" ? FIRST_BATCH : BATCH_MAX;
-			const earlier: DiscordMessage[] = [];
-			let before = mention.id;
-			let cut = false;
-			for (;;) {
-				const page = await run.link.rest.messagesBefore(where.id, before, 100);
-				const fresh = after === undefined ? page : page.filter((each) => later(each.id, after));
-				earlier.push(...fresh);
-				if (earlier.length >= most) {
-					// More than kept, or the cursor not reached yet: earlier ones are left out.
-					cut = earlier.length > most || fresh.length === page.length;
-					break;
-				}
-				if (fresh.length < page.length || page.length < 100) break;
-				before = page.at(-1)!.id;
-			}
+			const here = await collect(run, where.id, mention.id, after, most);
+			// A thread's first batch starts with what its channel said after the channel's cursor until the thread was made:
+			// its subagent was forked from before that.
+			const first = place.kind === "thread" && after === undefined;
+			const before = first
+				? await collect(run, place.parent.id, place.thread.id, await cursorOf(place.parent.id), BATCH_MAX)
+				: { messages: [], cut: false };
 			// Commands are never in a batch; nor are the bot's own messages.
-			const kept = [...earlier.slice(0, most).reverse(), mention].filter(
-				(each) => each.author?.id !== run.link.botId && (each === mention || !isCommand(run, each)),
-			);
-			const saved = await attachmentsOf(bot, place, kept, session, ctx);
+			const keep = (messages: readonly DiscordMessage[]) =>
+				messages.filter(
+					(each) => each.author?.id !== run.link.botId && (each === mention || !isCommand(run, each)),
+				);
+			const channelPart = keep(before.messages);
+			const herePart = keep([...here.messages, mention]);
+			const saved = await attachmentsOf(bot, place, [...channelPart, ...herePart], session, ctx);
 			const names = (id: string) => run.link.nameOf(id);
-			const lines = kept.flatMap((each) => {
-				const line = batchLine(each, names, run.link.botId, run.link.botRoles);
-				return line === undefined ? [] : [saved(each, line)];
-			});
+			const linesOf = (messages: readonly DiscordMessage[]) =>
+				messages.flatMap((each) => {
+					const line = batchLine(each, names, run.link.botId, run.link.botRoles);
+					return line === undefined ? [] : [saved(each, line)];
+				});
+			const channelLines = linesOf(channelPart);
+			const hereLines = linesOf(herePart);
+			const count = channelLines.length + hereLines.length;
+			const cut = here.cut || before.cut;
 			const server = place.kind === "channel" ? place.channel.guild : place.parent.guild;
 			const name =
 				(place.kind === "channel"
@@ -479,7 +563,16 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 						? "since the thread started"
 						: "the newest ones"
 					: "since you were last mentioned there";
-			const header = `[${name}: ${lines.length} message${lines.length === 1 ? "" : "s"} ${since}${cut ? ", earlier ones left out" : ""}; the last one mentions you]`;
+			const header = `[${name}: ${count} message${count === 1 ? "" : "s"} ${since}${cut ? ", earlier ones left out" : ""}; the last one mentions you]`;
+			const lines =
+				channelLines.length === 0
+					? hereLines
+					: [
+							`[#${place.kind === "thread" ? place.parent.name : ""}, before the thread]`,
+							...channelLines,
+							"[The thread]",
+							...hereLines,
+						];
 			return { id: mention.id, channel: mention.channel_id, author, text: [header, ...lines].join("\n\n") };
 		};
 
@@ -675,6 +768,11 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 							status: (status) => {
 								if (links.value.get(bot) !== run) return;
 								setStatus(bot, statusOf(status));
+								// A new gateway session (a start, a reconnect after an outage): what was missed meanwhile.
+								if (status.kind === "ready")
+									void catchUp(bot, run).catch(async (error: unknown) =>
+										reportError(`discord: bot ${bot}'s catch-up`, error, await live),
+									);
 								if (
 									status.kind === "ready" &&
 									status.application !== undefined &&
@@ -801,7 +899,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					if (row === undefined) tx.put(channels, { bot, channel, on });
 					else if (row.on !== on) tx.update(channels, { bot, channel }, { on });
 					// Switched on, the channel's first batch starts now: nothing said before reaches the agent.
-					if (on && row?.on !== true) tx.put(cursors, { bot, channel, after: snowflakeAt(Date.now()) });
+					// The id just before this millisecond's first: a message written in it is after the cursor.
+					if (on && row?.on !== true)
+						tx.put(cursors, { bot, channel, after: String(BigInt(snowflakeAt(Date.now())) - 1n) });
 					const others = all.items
 						.filter((each) => each.on && each.channel !== channel)
 						.map((each) => each.channel);
