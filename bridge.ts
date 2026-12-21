@@ -920,6 +920,32 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				await onEnded(session, report, ctx);
 				return null;
 			},
+			sendFile: async ({ session, conversation, name, data, text }, ctx) => {
+				const channel = bySession.get(session);
+				if (channel === undefined) throw invalid("args", "discord: this session is no Discord channel's");
+				const run = links.value.get(channel.bot);
+				if (run === undefined) throw invalid("args", "discord: the bot is not connected to Discord now");
+				// A thread's subagent sends to its thread; the main agent (and any other conversation) to the channel.
+				const rows = await self.tx(
+					(tx) =>
+						tx.page(
+							threads,
+							query(Threads).where((row) => eq(row.bot, channel.bot)),
+							CHANNELS_MAX,
+						),
+					ctx,
+				);
+				const thread = rows.items.find((row) => row.session === session && row.conversation === conversation);
+				const target = thread?.thread ?? channel.channel;
+				const limit = run.link.uploadLimit(target);
+				if (data.length > limit)
+					throw invalid(
+						"args",
+						`discord: ${name} is ${(data.length / 1048576).toFixed(1)} MiB; this server takes at most ${limit / 1048576} MiB a message`,
+					);
+				await run.link.rest.postFile(target, name, data, text ?? "");
+				return { channel: target };
+			},
 		};
 	});
 }

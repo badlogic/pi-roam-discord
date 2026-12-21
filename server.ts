@@ -35,6 +35,7 @@ export default defineFacet((host) => {
 					await bridge.ended({ session, report }, ctx);
 					return null;
 				},
+				sendFile: (file, ctx) => bridge.sendFile({ session, ...file }, ctx),
 			};
 		},
 		{

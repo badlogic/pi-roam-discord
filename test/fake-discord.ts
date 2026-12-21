@@ -11,7 +11,13 @@ import { snowflakeAt } from "../discord/inbound.ts";
 export const FAKE_APPLICATION = "112233445566778899";
 
 /** A message the bridge posted: its channel and text. */
-export type Posted = { readonly channel: string; readonly content: string; readonly replyTo?: string };
+export type Posted = {
+	readonly channel: string;
+	readonly content: string;
+	readonly replyTo?: string;
+	/** A file posted with it: its name and bytes. */
+	readonly file?: { readonly name: string; readonly bytes: Uint8Array };
+};
 
 /** A channel as the stand-in knows it (the fields Discord sends). */
 export type FakeChannel = {
@@ -216,7 +222,23 @@ export class FakeDiscord {
 	async #rest(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		const chunks: Buffer[] = [];
 		for await (const chunk of request) chunks.push(chunk as Buffer);
-		const body = chunks.length === 0 ? undefined : JSON.parse(Buffer.concat(chunks).toString("utf8"));
+		const raw = Buffer.concat(chunks);
+		const type = request.headers["content-type"] ?? "";
+		// A file's post is multipart: its message in `payload_json`, its file in `files[0]`.
+		const form = type.startsWith("multipart/")
+			? await new Response(raw, { headers: { "content-type": type } }).formData()
+			: undefined;
+		const filePart = form?.get("files[0]");
+		const file =
+			filePart instanceof Blob
+				? { name: (filePart as File).name, bytes: new Uint8Array(await filePart.arrayBuffer()) }
+				: undefined;
+		const body =
+			form !== undefined
+				? JSON.parse(String(form.get("payload_json")))
+				: chunks.length === 0
+					? undefined
+					: JSON.parse(raw.toString("utf8"));
 		const json = (status: number, value: unknown) => {
 			response.writeHead(status, { "content-type": "application/json" });
 			response.end(JSON.stringify(value));
@@ -258,6 +280,7 @@ export class FakeDiscord {
 				channel: channel!,
 				content,
 				...(message_reference === undefined ? {} : { replyTo: message_reference.message_id }),
+				...(file === undefined ? {} : { file }),
 			});
 			// The bot's answer is a message of the channel too.
 			const id = this.#nextId();

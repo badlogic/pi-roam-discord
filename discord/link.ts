@@ -66,6 +66,8 @@ export class Link {
 	readonly #gateway: Gateway;
 	readonly #channels = new Map<string, KnownChannel>();
 	readonly #guilds = new Map<string, string>();
+	/** Each server's boost tier (its upload limit). */
+	readonly #tiers = new Map<string, number>();
 	readonly #typing = new Map<string, { readonly interval: unknown; readonly until: unknown }>();
 	readonly #turns = new Map<string, Promise<void>>();
 	#stopped = false;
@@ -121,6 +123,12 @@ export class Link {
 			(message.mentions ?? []).some((user) => user.id === this.#botId) ||
 			(message.mention_roles ?? []).some((role) => this.#botRoles.has(role))
 		);
+	}
+
+	/** How many bytes a message's files may have in channel `id`: its server's limit by its boost tier. */
+	uploadLimit(id: string): number {
+		const tier = this.#tiers.get(this.#channels.get(id)?.guildId ?? "") ?? 0;
+		return (tier >= 3 ? 100 : tier === 2 ? 50 : 10) * 1024 * 1024;
 	}
 
 	/** Channel `id`'s name as known (`undefined`: not known). */
@@ -214,6 +222,7 @@ export class Link {
 				};
 				if (guild.unavailable === true) return;
 				this.#guilds.set(guild.id, guild.name ?? "");
+				this.#tiers.set(guild.id, (data as { premium_tier?: number }).premium_tier ?? 0);
 				for (const role of (data as { roles?: Role[] }).roles ?? []) this.#role(role);
 				for (const channel of [...(guild.channels ?? []), ...(guild.threads ?? [])])
 					this.#keep({ ...channel, guild_id: guild.id });

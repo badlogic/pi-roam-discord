@@ -25,7 +25,7 @@ import {
 	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import { inputAuthor } from "@earendil-works/pi-roam/v1/harness";
+import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, AgentKind, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
@@ -42,6 +42,7 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { type BotId, BotKind, type ChannelId } from "../contract.ts";
+import { DiscordRelay } from "../own.ts";
 import { FAKE_APPLICATION, FakeDiscord } from "./fake-discord.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -526,6 +527,35 @@ it("catches up on a mention it missed while offline, with what came before it", 
 	const inputs = await inputsOf(await generalSession());
 	assert.equal(inputs.length, 2);
 	assert.ok(inOrder(inputs[1]!, ["): while you were away", "): are you there?"]), inputs[1]);
+});
+
+it("posts a file an agent sends to its channel, refused past the server's limit", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const session = await generalSession();
+	// As the session's worker does for its agent's send_file (the file read from its machine).
+	const asWorker = <T>(fn: (relay: Reference<typeof DiscordRelay>, ctx: Ctx<PiRoamPrincipal>) => Promise<T>) =>
+		t.host.root(async (ctx) => fn(await ctx.get(DiscordRelay, { session }), ctx), context, {
+			principal: { kind: "worker", session },
+		});
+	const data = new TextEncoder().encode("a,b\n1,2\n");
+	const sent = await asWorker((relay, ctx) =>
+		relay.sendFile({ conversation: "1" as ConversationKey, name: "table.csv", data, text: "Here it is" }, ctx),
+	);
+	assert.deepEqual(sent, { channel: GENERAL });
+	await discord.until((posted) => posted.length > 1);
+	const posted = discord.posted[1]!;
+	assert.deepEqual([posted.channel, posted.content, posted.file?.name], [GENERAL, "Here it is", "table.csv"]);
+	assert.deepEqual([...posted.file!.bytes], [...data]);
+	await assert.rejects(
+		asWorker((relay, ctx) =>
+			relay.sendFile(
+				{ conversation: "1" as ConversationKey, name: "big.bin", data: new Uint8Array(11 * 1048576) },
+				ctx,
+			),
+		),
+		/at most 10 MiB/,
+	);
 });
 
 it("says Discord refused the token", async () => {

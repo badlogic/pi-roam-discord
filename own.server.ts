@@ -4,6 +4,7 @@
 import {
 	arr,
 	bool,
+	bytes,
 	map,
 	method,
 	obj,
@@ -14,6 +15,7 @@ import {
 	str,
 	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
+import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { BotChannel, BotId, BotStatus, ChannelId, TOKEN_MAX } from "./contract.ts";
 import { Bridge, RunReport } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
@@ -49,5 +51,9 @@ export const DiscordBridge = discordPlugin.local("bridge", {
 		switchChannel: method(obj({ bot: BotId, channel: ChannelId, on: bool() }), arr(ChannelId)),
 		clear: method(obj({ bot: BotId })),
 		ended: method(obj({ session: SessionId, report: RunReport })),
+		sendFile: method(
+			obj({ session: SessionId, conversation: ConversationKey, name: str(), data: bytes(), text: opt(str()) }),
+			obj({ channel: str() }),
+		),
 	},
 });

@@ -68,6 +68,19 @@ export class Rest {
 		return ids;
 	}
 
+	/** Posts file `name` (`data`) with `text` to channel `channel`, pinging nobody; answers the message's id. */
+	async postFile(channel: string, name: string, data: Uint8Array, text: string): Promise<string> {
+		const form = new FormData();
+		form.set(
+			"payload_json",
+			JSON.stringify({ content: text.slice(0, MESSAGE_MAX), allowed_mentions: { parse: [] } }),
+		);
+		// Copied into a plain ArrayBuffer: what a Blob takes.
+		form.set("files[0]", new Blob([new Uint8Array(data)]), name);
+		const answer = (await this.#call("POST", `/channels/${channel}/messages`, form)) as { id?: string };
+		return answer.id ?? "";
+	}
+
 	/** Shows "typing…" in channel `channel` (for about 10 s). */
 	async typing(channel: string): Promise<void> {
 		await this.#call("POST", `/channels/${channel}/typing`, undefined);
@@ -91,10 +104,10 @@ export class Rest {
 				method,
 				headers: {
 					authorization: `Bot ${this.#options.token}`,
-					...(body === undefined ? {} : { "content-type": "application/json" }),
+					...(body === undefined || body instanceof FormData ? {} : { "content-type": "application/json" }),
 					"user-agent": "DiscordBot (https://github.com/badlogic/pi-roam-discord, 0.1.0)",
 				},
-				...(body === undefined ? {} : { body: JSON.stringify(body) }),
+				...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }),
 			});
 			if (response.status === 204) return {};
 			// Trust boundary: Discord's JSON, read for the fields named.

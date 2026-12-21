@@ -18,10 +18,12 @@ import {
 	section,
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { HarnessPlugins, SessionSettings, thingTools } from "@earendil-works/pi-roam/v1/worker/harness";
 import { serveChannelWorker } from "./channel-worker.ts";
+import { BotKind } from "./contract.ts";
 import { BRIDGE_NAME, type Bridge, DiscordRelay, type RunEnded, threadOfAgent } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
+import { SEND_DESCRIPTION, SEND_INSTRUCTIONS, sendFileTool } from "./send-file-tool.ts";
 
 /** How long a run's end waits for the server's first word on the bridge before it reports anyway. */
 const BRIDGE_WAIT_MS = 2_000;
@@ -32,8 +34,13 @@ const RUN_PAGES_MAX = 50;
 /** Run failures that are nobody's news in Discord: a Stop, a reset, nothing to answer. */
 const QUIET_FAILURES: ReadonlySet<string> = new Set(["aborted", "reset", "nothing_to_answer"]);
 
-export default defineFacet((host) => {
+export default defineFacet((host, self) => {
 	serveChannelWorker(host);
+	thingTools(self, BotKind, {
+		description: SEND_DESCRIPTION,
+		instructions: SEND_INSTRUCTIONS,
+		tools: () => [sendFileTool()],
+	});
 	// The extension reads registries and holds the relay: a registry is read from an object's `self`.
 	contribute(host, discordPlugin.id("relay"), (self) => {
 		const session = self.registry(WorkerRuntime).value.session;

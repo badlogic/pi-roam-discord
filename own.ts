@@ -3,6 +3,7 @@
 
 import {
 	arr,
+	bytes,
 	lit,
 	method,
 	nul,
@@ -19,6 +20,9 @@ import {
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import type { ChannelId } from "./contract.ts";
 import { discordPlugin } from "./plugin.ts";
+
+/** The largest file the bridge moves either way: an attachment downloaded into a session, a file an agent sends. */
+export const FILE_BYTES_MAX = 25 * 1024 * 1024;
 
 /** What a session bridged to a channel knows of it: the channel's and its server's names (`""` while unknown). */
 export const Bridge = obj({ channel: str({ max: 200 }), guild: str({ max: 200 }) });
@@ -60,7 +64,23 @@ export const DiscordRelay = discordPlugin.remote("relay", {
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { bridge: union([Bridge, nul()]) },
-	methods: { ended: method(RunReport) },
+	methods: {
+		ended: method(RunReport),
+		/**
+		 * Posts file `name` (`data`) with `text` to where `conversation` answers (the channel for the main one, its thread
+		 * for a thread's subagent); answers where it went, refused when the session is no channel's or the file is too
+		 * large for the server.
+		 */
+		sendFile: method(
+			obj({
+				conversation: ConversationKey,
+				name: str({ min: 1, max: 300 }),
+				data: bytes({ max: FILE_BYTES_MAX }),
+				text: opt(str({ max: 2000 })),
+			}),
+			obj({ channel: str() }),
+		),
+	},
 });
 
 /**
@@ -95,9 +115,6 @@ export const COMMANDS = ["stop", "status", "compact"] as const;
 
 /** A channel command (see `COMMANDS`). */
 export type Command = (typeof COMMANDS)[number];
-
-/** The largest attachment downloaded into a session; a larger one is given as its address. */
-export const FILE_BYTES_MAX = 25 * 1024 * 1024;
 
 /** The most attachments one batch downloads. */
 export const FILES_MAX = 20;
