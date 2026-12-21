@@ -13,7 +13,8 @@
 // - Work for one channel and its threads is taken one at a time, so a channel's first messages make one session and
 //   reach it in order.
 //
-// The token is read from Secrets only to connect; the rows keep Secrets' token for it, never the value.
+// The token is read from Secrets only to connect; the rows keep Secrets' token for it, never the value. Discord's
+// addresses are its own unless `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` name others (a test's stand-in).
 
 import {
 	bool,
@@ -39,7 +40,7 @@ import type { ConversationKey, InputAuthor } from "@earendil-works/pi-roam/v1/ha
 import { makeWorkspace, ServerRuntime, Things, WebSocket } from "@earendil-works/pi-roam/v1/server";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
-import { type BotChannel, BotId, type BotStatus, ChannelId } from "./contract.ts";
+import { type BotChannel, BotId, type BotStatus, type ChannelId } from "./contract.ts";
 import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
 import { type DiscordMessage, type Inbound, inbound } from "./discord/inbound.ts";
 import { type KnownChannel, Link, type Place } from "./discord/link.ts";
@@ -68,6 +69,9 @@ const SETUP_RETRY_MS = 3 * 60_000;
 /** A conversation's key as a column (the schema's pattern is the arguments'). */
 const ConversationColumn = str<ConversationKey>();
 
+/** A channel's (or thread's) id as a column: a table column takes no length or pattern (the schema's is the arguments'). */
+const ChannelColumn = str<ChannelId>();
+
 /** One row per bot: where its sessions are made and for whom, its token in Secrets (`""`: none), its switch. */
 const Bots = discordPlugin.table("bots", {
 	version: 1,
@@ -78,7 +82,7 @@ const Bots = discordPlugin.table("bots", {
 /** One row per channel of a bot switched on (or on once): whether it is on, and its session once made. */
 const Channels = discordPlugin.table("channels", {
 	version: 1,
-	columns: { bot: BotId, channel: ChannelId, on: bool(), session: opt(SessionIdSchema) },
+	columns: { bot: BotId, channel: ChannelColumn, on: bool(), session: opt(SessionIdSchema) },
 	key: ["bot", "channel"],
 });
 
@@ -90,8 +94,8 @@ const Threads = discordPlugin.table("threads", {
 	version: 1,
 	columns: {
 		bot: BotId,
-		thread: ChannelId,
-		channel: ChannelId,
+		thread: ChannelColumn,
+		channel: ChannelColumn,
 		session: SessionIdSchema,
 		conversation: opt(ConversationColumn),
 	},
@@ -363,8 +367,8 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				const run: Running = {
 					link: new Link({
 						token,
-						gateway: GATEWAY_URL,
-						api: API_URL,
+						gateway: process.env.PI_DISCORD_GATEWAY_URL ?? GATEWAY_URL,
+						api: process.env.PI_DISCORD_API_URL ?? API_URL,
 						// Cast: `ws`'s socket has the WHATWG listeners the gateway uses (`message`'s `data`, `close`'s code).
 						socket: (url) => new WebSocket(url) as unknown as GatewaySocket,
 						fetch: globalThis.fetch,
@@ -464,15 +468,19 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			switchChannel: ({ bot, channel, on }, ctx) =>
 				self.tx(async (tx) => {
 					if ((await tx.get(bots, { bot })) === undefined) throw invalid("args", `discord: no bot ${bot}`);
-					const row = await tx.get(channels, { bot, channel });
-					if (row === undefined) tx.put(channels, { bot, channel, on });
-					else if (row.on !== on) tx.update(channels, { bot, channel }, { on });
+					// The bot's channels as stored before this write (a page reads no write of its own transaction).
 					const all = await tx.page(
 						channels,
 						query(Channels).where((each) => eq(each.bot, bot)),
 						CHANNELS_MAX,
 					);
-					return all.items.filter((each) => each.on).map((each) => each.channel);
+					const row = all.items.find((each) => each.channel === channel);
+					if (row === undefined) tx.put(channels, { bot, channel, on });
+					else if (row.on !== on) tx.update(channels, { bot, channel }, { on });
+					const others = all.items
+						.filter((each) => each.on && each.channel !== channel)
+						.map((each) => each.channel);
+					return on ? [...others, channel].sort() : others;
 				}, ctx),
 			clear: ({ bot }, ctx) =>
 				self.tx(async (tx) => {

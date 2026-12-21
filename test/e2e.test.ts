@@ -1,0 +1,291 @@
+// The bridge end to end: a real Pi Roam server with this plugin and a faux model, a stand-in Discord on localhost
+// (`fake-discord.ts`). The owner adds a bot in Pi, pastes its token and switches a channel on; then a message in the
+// channel makes the channel's session and its main agent's answer is posted back, and a message in a thread of it has
+// the main agent spawn the thread's subagent, whose answers are posted to the thread (the subagent's "ready" and the
+// main agent's "ok" stay in Pi). One server per case: each case's world is its own.
+
+import assert from "node:assert/strict";
+import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+	type Ctx,
+	BACKGROUND_CONTEXT as context,
+	idOf,
+	type PiRoamPrincipal,
+	ThingsList,
+	until,
+	uuidv7,
+	type WorkspaceId,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
+import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import { AgentConversation, AgentKind, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
+import {
+	callAnswer,
+	ids,
+	owner as machineOwner,
+	type PagePerson,
+	TEST_MODEL_PROVIDER,
+	type TestServer,
+	testModelProvider,
+	testServer,
+	within,
+} from "@earendil-works/pi-roam/v1/testing";
+import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
+import { type BotId, BotKind, type ChannelId } from "../contract.ts";
+import { FakeDiscord } from "./fake-discord.ts";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+
+/**
+ * The plugin's own files in a folder of their own: the repository can't be a test server's plugin, as Pi Roam's
+ * built-in plugins under its `node_modules` would lie inside it.
+ */
+async function pluginCopy(): Promise<string> {
+	const copy = await mkdtemp(join(tmpdir(), "discord-plugin-"));
+	for (const name of await readdir(ROOT))
+		if ((/\.(ts|tsx|json|md)$/.test(name) && name !== "package-lock.json") || name === "discord")
+			await cp(join(ROOT, name), join(copy, name), { recursive: true });
+	return copy;
+}
+const TOKEN = "fake-bot-token";
+const GENERAL = "100" as ChannelId;
+const THREAD = "300";
+const RANDOM = "102";
+
+/**
+ * The main agent's answers, in the order its requests come: the channel's answer, the bridge's script (the subagent on
+ * a model of its own, so its answers are its own script's), and its "ok" (the faux model answers a conversation by how
+ * many answers it has).
+ */
+function mainScript(threadModel: unknown): string[] {
+	return [
+		"Hello from the channel.",
+		callAnswer("codemode", {
+			code:
+				'const name = "discord-300";\n' +
+				`try { return await tools.pi__subagents__tools__spawn({ name, task: "Answer with the one word: ready", model: ${JSON.stringify(threadModel)}, wait: true }); }\n` +
+				'catch { return await tools.pi__subagents__tools__send({ to: name, message: "Answer with the one word: ready", wait: true }); }',
+		}),
+		"ok",
+		"Second answer.",
+	];
+}
+
+/** The thread's subagent's answers: its "ready", then its answer to the thread's message. */
+const THREAD_SCRIPT = ["ready", "Hello from the thread.", "Thread again."];
+
+let t: TestServer;
+let discord: FakeDiscord;
+let owner: PagePerson;
+let bot: BotId;
+let pi: WorkspaceId;
+let plugin: string;
+
+/** Runs `fn` as the owner, over a link signed in as them. */
+async function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promise<T> {
+	return (await t.client(owner, context)).root(fn, context);
+}
+
+beforeEach(async () => {
+	discord = await FakeDiscord.start({
+		token: TOKEN,
+		guild: { id: "g1", name: "Test server" },
+		channels: [
+			{ id: GENERAL, type: 0, name: "general" },
+			{ id: "101", type: 2, name: "voice" },
+			{ id: RANDOM, type: 0, name: "random" },
+		],
+		more: [{ id: THREAD, type: 11, name: "Ideas", parent_id: GENERAL }],
+	});
+	process.env.PI_DISCORD_GATEWAY_URL = discord.gateway;
+	process.env.PI_DISCORD_API_URL = discord.api;
+	plugin = await pluginCopy();
+	t = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, context);
+	owner = await machineOwner(t, context);
+	pi = await t.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
+	const threads = await testModelProvider(
+		t,
+		{ workspace: pi, by: owner, script: THREAD_SCRIPT, name: "Threads" },
+		context,
+	);
+	const threadModel = { provider: threads, model: ids.model("faux-1"), thinking: "off" } as const;
+	const provider = await testModelProvider(t, { workspace: pi, by: owner, script: mainScript(threadModel) }, context);
+	// New sessions in Pi start on the faux model: Pi's session defaults name it.
+	const defaults = await until(
+		(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
+		(id) => id !== "",
+		within("Pi's session defaults", context),
+	);
+	await asOwner(async (ctx) => {
+		const ref = await ctx.get(SessionDefaultsKind.contract, {
+			workspace: pi,
+			thing: ids.thing(defaults, SessionDefaultsKind),
+		});
+		await withTicks(ref, "edit")!.setFields(
+			{ model: { provider, model: ids.model("faux-1"), thinking: "off" } },
+			ctx,
+		);
+	});
+	bot = await t.host.root(
+		async (ctx) =>
+			(
+				await makeThing(
+					await ctx.get(Things, {}),
+					BotKind,
+					{ workspace: pi, name: "Pi Bot", input: {}, by: { kind: "person", person: owner.person } },
+					ctx,
+				)
+			).thing,
+		context,
+	);
+	// The owner pastes the token and switches #general on once the bot sees it.
+	await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		const edit = withTicks(ref, "edit")!;
+		await edit.setToken({ token: TOKEN }, ctx);
+		await until(ref.status!, (status) => status.kind === "connected", within("the bot connected", ctx));
+		const seen = await until(ref.channels!, (channels) => channels.length === 2, within("#general seen", ctx));
+		// Only text, announcement and forum channels are offered: the voice channel is not.
+		assert.deepEqual(
+			seen.map((channel) => [channel.channel, channel.name, channel.guild, channel.on]),
+			[
+				[GENERAL, "general", "Test server", false],
+				[RANDOM, "random", "Test server", false],
+			],
+		);
+		assert.deepEqual(await edit.switchChannel({ channel: GENERAL, on: true }, ctx), [GENERAL]);
+	});
+});
+
+afterEach(async () => {
+	await t?.close(context);
+	await discord?.close();
+	if (plugin !== undefined) await rm(plugin, { recursive: true, force: true });
+	delete process.env.PI_DISCORD_GATEWAY_URL;
+	delete process.env.PI_DISCORD_API_URL;
+});
+
+it("bridges a channel to a session of its own and a thread to a subagent of it", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.some((post) => post.content === "Hello from the channel."));
+	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
+	// The channel has its session now, shown on the bot.
+	const session = await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		const [general] = (
+			await until(ref.channels!, (channels) => channels[0]?.session !== null, within("the session", ctx))
+		).filter((channel) => channel.channel === GENERAL);
+		return general?.session;
+	});
+	assert.ok(session);
+
+	discord.message(THREAD, "Ann", "A thread question");
+	await discord.until((posted) => posted.some((post) => post.content === "Hello from the thread."));
+	// The subagent's "ready" and the main agent's "ok" stay in Pi.
+	assert.deepEqual(discord.posted, [
+		{ channel: GENERAL, content: "Hello from the channel." },
+		{ channel: THREAD, content: "Hello from the thread." },
+	]);
+	assert.ok(discord.typing.includes(GENERAL));
+	assert.ok(discord.typing.includes(THREAD));
+	// The thread's next message goes to its subagent at once: the main agent hears nothing of it.
+	discord.message(THREAD, "Bob", "And another");
+	await discord.until((posted) => posted.some((post) => post.content === "Thread again."));
+	assert.deepEqual(discord.posted.at(-1), { channel: THREAD, content: "Thread again." });
+	assert.equal(discord.posted.length, 3);
+});
+
+it("takes no message of a channel switched off, nor a bot's", async () => {
+	discord.message(RANDOM, "Ann", "Anyone?");
+	discord.dispatch("MESSAGE_CREATE", {
+		id: "b1",
+		channel_id: GENERAL,
+		type: 0,
+		content: "beep",
+		author: { id: "other-bot", username: "otherbot", bot: true },
+	});
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.length > 0);
+	assert.deepEqual(discord.posted, [{ channel: GENERAL, content: "Hello from the channel." }]);
+	const channels = await asOwner(async (ctx) =>
+		until(
+			(await ctx.get(BotKind.contract, { workspace: pi, thing: bot })).channels!,
+			(list) => list.some((channel) => channel.session !== null),
+			within("general's session", ctx),
+		),
+	);
+	assert.deepEqual(
+		channels.map((channel) => [channel.channel, channel.session !== null]),
+		[
+			[GENERAL, true],
+			[RANDOM, false],
+		],
+	);
+});
+
+it("posts no answer to people writing in Pi: their talk with the channel's session stays there", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!");
+	await discord.until((posted) => posted.length > 0);
+	const session = await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		return (await until(ref.channels!, (list) => list[0]?.session !== null, within("the session", ctx)))[0]!.session!;
+	});
+	// The owner writes in the session in Pi; its run (a script, then "ok") answers them alone.
+	await asOwner(async (ctx) => {
+		const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
+		const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
+		const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
+		const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
+		const feed = await ctx.get(AgentConversation, { session, conversation: main });
+		await withTicks(feed, "send")!.submit({ parts: ["From Pi"], whenBusy: "steer", requestId: uuidv7() }, ctx);
+		await until(
+			withTicks(feed, "read")!.view,
+			(view) => answers(view as ConversationView | null).includes("ok"),
+			within("the answer in Pi", ctx),
+		);
+	});
+	discord.message(GENERAL, "Ann", "Still there?");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(
+		discord.posted.map((post) => post.content),
+		["Hello from the channel.", "Second answer."],
+	);
+});
+
+it("says Discord refused the token", async () => {
+	await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		await withTicks(ref, "edit")!.setToken({ token: "wrong" }, ctx);
+		await until(
+			ref.status!,
+			(status) => status.kind === "failed" && status.why === "token",
+			within("the token refused", ctx),
+		);
+		assert.equal(ref.token!.value, true);
+	});
+});
+
+it("disconnects when switched off, and connects again when switched on", async () => {
+	await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		const edit = withTicks(ref, "edit")!;
+		await edit.setEnabled({ enabled: false }, ctx);
+		await until(ref.status!, (status) => status.kind === "off", within("the bot off", ctx));
+		await edit.setEnabled({ enabled: true }, ctx);
+		await until(ref.status!, (status) => status.kind === "connected", within("the bot on again", ctx));
+	});
+	assert.equal(discord.connections, 1);
+});
+
+/** The final answers' texts in a conversation's window. */
+function answers(view: ConversationView | null): string[] {
+	return (view?.entries ?? []).flatMap((entry) => {
+		const message = entry.model?.[0];
+		if (entry.kind !== "pi.assistant" || message?.role !== "assistant") return [];
+		return [message.content.map((part) => (part.type === "text" ? part.text : "")).join("")];
+	});
+}

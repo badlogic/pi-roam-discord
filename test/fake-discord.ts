@@ -1,0 +1,169 @@
+// A stand-in for Discord on localhost, for the end-to-end test: its gateway (hello, identify with the one token it
+// takes, ready, one server with its channels, then whatever the test sends) and the REST calls the bridge makes (a
+// channel's read, a message's post, "typing…"). The test waits on what was posted through `posted`, never a sleep.
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { type WebSocket, WebSocketServer } from "ws";
+
+/** A message the bridge posted: its channel and text. */
+export type Posted = { readonly channel: string; readonly content: string };
+
+/** A channel as the stand-in knows it (the fields Discord sends). */
+export type FakeChannel = {
+	readonly id: string;
+	readonly type: number;
+	readonly name: string;
+	readonly parent_id?: string;
+};
+
+/** What a stand-in is made with: the token it takes, its server's id and name, its channels. */
+export type FakeOptions = {
+	readonly token: string;
+	readonly guild: { readonly id: string; readonly name: string };
+	readonly channels: readonly FakeChannel[];
+	/** Channels it answers by REST only (threads the gateway didn't announce). */
+	readonly more?: readonly FakeChannel[];
+};
+
+/** Discord on localhost (see the file's head). */
+export class FakeDiscord {
+	readonly posted: Posted[] = [];
+	readonly typing: string[] = [];
+	readonly #options: FakeOptions;
+	readonly #http: Server;
+	readonly #ws: WebSocketServer;
+	readonly #sockets = new Set<WebSocket>();
+	readonly #waiters = new Set<() => void>();
+	#seq = 0;
+
+	private constructor(options: FakeOptions) {
+		this.#options = options;
+		this.#http = createServer((request, response) => void this.#rest(request, response));
+		this.#ws = new WebSocketServer({ server: this.#http });
+		this.#ws.on("connection", (socket) => this.#connected(socket));
+	}
+
+	/** A stand-in listening on a free port. */
+	static async start(options: FakeOptions): Promise<FakeDiscord> {
+		const fake = new FakeDiscord(options);
+		await new Promise<void>((resolve) => fake.#http.listen(0, "127.0.0.1", resolve));
+		return fake;
+	}
+
+	/** Its gateway's address. */
+	get gateway(): string {
+		return `ws://127.0.0.1:${(this.#http.address() as AddressInfo).port}/gateway`;
+	}
+
+	/** Its API's address. */
+	get api(): string {
+		return `http://127.0.0.1:${(this.#http.address() as AddressInfo).port}/api/v10`;
+	}
+
+	/** How many gateway connections are open now. */
+	get connections(): number {
+		return this.#sockets.size;
+	}
+
+	/** Sends a dispatch to every open connection. */
+	dispatch(type: string, data: unknown): void {
+		for (const socket of this.#sockets) socket.send(JSON.stringify({ op: 0, s: ++this.#seq, t: type, d: data }));
+	}
+
+	/** A message by `author` in `channel`, as Discord sends it. */
+	message(channel: string, author: string, content: string): void {
+		this.dispatch("MESSAGE_CREATE", {
+			id: String(Date.now()) + String(this.#seq),
+			channel_id: channel,
+			guild_id: this.#options.guild.id,
+			type: 0,
+			content,
+			author: { id: `user-${author}`, username: author.toLowerCase(), global_name: author },
+			mentions: [],
+			attachments: [],
+		});
+	}
+
+	/** Resolves once `done` holds for what was posted (checked at each post). */
+	until(done: (posted: readonly Posted[]) => boolean): Promise<void> {
+		if (done(this.posted)) return Promise.resolve();
+		return new Promise((resolve) => {
+			const check = () => {
+				if (!done(this.posted)) return;
+				this.#waiters.delete(check);
+				resolve();
+			};
+			this.#waiters.add(check);
+		});
+	}
+
+	/** Resolves once a gateway connection identified (`READY` sent). */
+	untilConnected(): Promise<void> {
+		return this.#readied ?? new Promise((resolve) => this.#readyWaiters.push(resolve));
+	}
+
+	#readied: Promise<void> | undefined;
+	readonly #readyWaiters: (() => void)[] = [];
+
+	async close(): Promise<void> {
+		for (const socket of this.#sockets) socket.terminate();
+		await new Promise<void>((resolve) => this.#ws.close(() => resolve()));
+		await new Promise<void>((resolve) => this.#http.close(() => resolve()));
+	}
+
+	#connected(socket: WebSocket): void {
+		socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }));
+		socket.on("message", (raw) => {
+			const payload = JSON.parse(String(raw)) as { op: number; d: { token?: string } };
+			if (payload.op === 1) return socket.send(JSON.stringify({ op: 11 }));
+			if (payload.op !== 2 && payload.op !== 6) return;
+			if (payload.d.token !== this.#options.token) return socket.close(4004, "Authentication failed.");
+			this.#sockets.add(socket);
+			socket.on("close", () => this.#sockets.delete(socket));
+			const send = (type: string, data: unknown) =>
+				socket.send(JSON.stringify({ op: 0, s: ++this.#seq, t: type, d: data }));
+			send("READY", {
+				session_id: "fake-session",
+				resume_gateway_url: this.gateway,
+				user: { id: "bot-1", username: "pibot", global_name: "Pi Bot", bot: true },
+			});
+			const { guild, channels } = this.#options;
+			send("GUILD_CREATE", { id: guild.id, name: guild.name, channels, threads: [] });
+			this.#readied = Promise.resolve();
+			for (const resolve of this.#readyWaiters.splice(0)) resolve();
+		});
+	}
+
+	async #rest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		const chunks: Buffer[] = [];
+		for await (const chunk of request) chunks.push(chunk as Buffer);
+		const body = chunks.length === 0 ? undefined : JSON.parse(Buffer.concat(chunks).toString("utf8"));
+		const json = (status: number, value: unknown) => {
+			response.writeHead(status, { "content-type": "application/json" });
+			response.end(JSON.stringify(value));
+		};
+		if (request.headers.authorization !== `Bot ${this.#options.token}`)
+			return json(401, { message: "401: Unauthorized" });
+		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(request.url ?? "");
+		if (match === null) return json(404, { message: "Unknown route" });
+		const [, channel, what] = match;
+		if (what === undefined && request.method === "GET") {
+			const known = [...this.#options.channels, ...(this.#options.more ?? [])].find((each) => each.id === channel);
+			if (known === undefined) return json(404, { message: "Unknown Channel" });
+			return json(200, { ...known, guild_id: this.#options.guild.id });
+		}
+		if (what === "/typing") {
+			this.typing.push(channel!);
+			response.writeHead(204).end();
+			return;
+		}
+		if (what === "/messages" && request.method === "POST") {
+			this.posted.push({ channel: channel!, content: (body as { content: string }).content });
+			json(200, { id: String(this.posted.length) });
+			for (const check of [...this.#waiters]) check();
+			return;
+		}
+		json(405, { message: "405: Method Not Allowed" });
+	}
+}
