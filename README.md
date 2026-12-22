@@ -6,7 +6,7 @@ channel's conversation.
 
 ## Install
 
-Pi Roam isn't on npm yet. Into a running Pi: **Add plugin** on the Plugins page with this repository's address
+Into a running Pi: **Add plugin** on the Plugins page with this repository's address
 (`https://github.com/badlogic/pi-roam-discord`), or from a terminal on the Pi's machine:
 
 ```sh
@@ -104,16 +104,7 @@ environment names others in `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` (t
 
 ## Develop
 
-The plugin's `devDependencies` point at a local release of Pi Roam (`file:` tarballs on the author's machine), for
-checking and testing only. To develop it elsewhere, make a local release from a Pi Roam checkout and point the `file:`
-paths (in `devDependencies` and `overrides`) at its tarballs; Pi Roam's `docs/writing-plugins.md` ("Before Pi Roam is on
-npm") shows the command:
-
-```sh
-npm run release:roam:local -- --out ~/pi-roam-release --skip-test   # in the Pi Roam checkout
-```
-
-Then, in this folder:
+In this folder:
 
 ```sh
 npm install --ignore-scripts
