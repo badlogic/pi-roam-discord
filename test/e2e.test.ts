@@ -17,6 +17,7 @@ import {
 	BACKGROUND_CONTEXT as context,
 	idOf,
 	type PiRoamPrincipal,
+	plugin as pluginOf,
 	type Reference,
 	type SessionId,
 	ThingsList,
@@ -28,7 +29,7 @@ import {
 import type { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
-import { AgentConversation, AgentKind, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentConversation, AgentKind, SessionControl, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	callAnswer,
 	ids,
@@ -282,6 +283,36 @@ it("posts no answer to people writing in Pi: their talk with the channel's sessi
 	assert.deepEqual(
 		discord.posted.map((post) => post.content),
 		["Hello from the channel.", "Second answer."],
+	);
+});
+
+it("posts the answer to another plugin's input to the channel, as no reply", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const session = await asOwner(async (ctx) => {
+		const ref = await ctx.get(BotKind.contract, { workspace: pi, thing: bot });
+		return (await until(ref.channels!, (list) => list[0]?.session !== null, within("the session", ctx)))[0]!.session!;
+	});
+	// Another plugin's server code (a scheduler) wakes the channel's session; its run (a script, then "ok") is posted.
+	await t.host.root(
+		async (ctx) =>
+			(await ctx.get(SessionControl, { session })).send(
+				{
+					text: "Scheduled: check the news",
+					author: { kind: "plugin", plugin: pluginOf("badlogic.automation").name, name: "Schedule: news" },
+					requestId: "automation:test",
+				},
+				ctx,
+			),
+		context,
+	);
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(
+		discord.posted.map((post) => [post.content, post.replyTo]),
+		[
+			["Hello from the channel.", discord.posted[0]!.replyTo],
+			["ok", undefined],
+		],
 	);
 });
 
