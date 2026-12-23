@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### Added
+
+- An answer of exactly `NO_REPLY` (or an empty one) posts nothing and stops "typing…"; the agents are told to give it
+  when there is nothing worth posting (a scheduled check with nothing new).
+
 ## [0.1.0]
 
 ### Added

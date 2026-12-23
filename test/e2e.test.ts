@@ -3,7 +3,8 @@
 // channel makes the channel's session and its main agent's answer is posted back, and a message in a thread of it has
 // the main agent spawn the thread's subagent, whose answers are posted to the thread (the subagent's "ready" and the
 // main agent's "ok" stay in Pi). Also: a channel switched off and a bot's message are ignored, people writing in Pi get
-// their answers in Pi only, an archived channel session is replaced, a refused token shows, the switch disconnects.
+// their answers in Pi only, a run answering exactly NO_REPLY posts nothing, an archived channel session is replaced, a
+// refused token shows, the switch disconnects.
 // One server per case: each case's world is its own.
 
 import assert from "node:assert/strict";
@@ -114,6 +115,30 @@ async function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promis
 	return (await t.client(owner, context)).root(fn, context);
 }
 
+/** Has new sessions in Pi start on a faux model answering with `script`: Pi's session defaults name it. */
+async function startSessionsOn(script: readonly string[], name?: string): Promise<void> {
+	const provider = await testModelProvider(
+		t,
+		{ workspace: pi, by: owner, script, ...(name === undefined ? {} : { name }) },
+		context,
+	);
+	const defaults = await until(
+		(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
+		(id) => id !== "",
+		within("Pi's session defaults", context),
+	);
+	await asOwner(async (ctx) => {
+		const ref = await ctx.get(SessionDefaultsKind.contract, {
+			workspace: pi,
+			thing: ids.thing(defaults, SessionDefaultsKind),
+		});
+		await withTicks(ref, "edit")!.setFields(
+			{ model: { provider, model: ids.model("faux-1"), thinking: "off" } },
+			ctx,
+		);
+	});
+}
+
 beforeEach(async () => {
 	discord = await FakeDiscord.start({
 		token: TOKEN,
@@ -141,23 +166,7 @@ beforeEach(async () => {
 		context,
 	);
 	const threadModel = { provider: threads, model: ids.model("faux-1"), thinking: "off" } as const;
-	const provider = await testModelProvider(t, { workspace: pi, by: owner, script: mainScript(threadModel) }, context);
-	// New sessions in Pi start on the faux model: Pi's session defaults name it.
-	const defaults = await until(
-		(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
-		(id) => id !== "",
-		within("Pi's session defaults", context),
-	);
-	await asOwner(async (ctx) => {
-		const ref = await ctx.get(SessionDefaultsKind.contract, {
-			workspace: pi,
-			thing: ids.thing(defaults, SessionDefaultsKind),
-		});
-		await withTicks(ref, "edit")!.setFields(
-			{ model: { provider, model: ids.model("faux-1"), thinking: "off" } },
-			ctx,
-		);
-	});
+	await startSessionsOn(mainScript(threadModel));
 	bot = await t.host.root(
 		async (ctx) =>
 			(
@@ -266,11 +275,7 @@ it("posts no answer to people writing in Pi: their talk with the channel's sessi
 	});
 	// The owner writes in the session in Pi; its run (a script, then "ok") answers them alone.
 	await asOwner(async (ctx) => {
-		const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
-		const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
-		const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
-		const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
-		const feed = await ctx.get(AgentConversation, { session, conversation: main });
+		const feed = await mainFeed(session, ctx);
 		await withTicks(feed, "send")!.submit({ parts: ["From Pi"], whenBusy: "steer", requestId: uuidv7() }, ctx);
 		await until(
 			withTicks(feed, "read")!.view,
@@ -313,6 +318,42 @@ it("posts the answer to another plugin's input to the channel, as no reply", asy
 			["Hello from the channel.", discord.posted[0]!.replyTo],
 			["ok", undefined],
 		],
+	);
+});
+
+it("posts nothing for another plugin's input whose run answers exactly NO_REPLY", async () => {
+	// The channel's session starts on a model of this case's script: its second answer is the scheduled run's.
+	await startSessionsOn(["Hello from the channel.", "NO_REPLY", "After the quiet one."], "Quiet");
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const session = await generalSession();
+	await t.host.root(
+		async (ctx) =>
+			(await ctx.get(SessionControl, { session })).send(
+				{
+					text: "Scheduled: check the news",
+					author: { kind: "plugin", plugin: pluginOf("badlogic.automation").name, name: "Schedule: news" },
+					requestId: "automation:quiet",
+				},
+				ctx,
+			),
+		context,
+	);
+	// The scheduled run ends before the next mention, which would otherwise join it.
+	await asOwner(async (ctx) => {
+		const feed = await mainFeed(session, ctx);
+		await until(
+			withTicks(feed, "read")!.view,
+			(view) => answers(view as ConversationView | null).includes("NO_REPLY"),
+			within("the scheduled run's answer", ctx),
+		);
+	});
+	// The next mention's answer is posted after whatever the scheduled run posted: here nothing.
+	discord.message(GENERAL, "Ann", "Anything new?", "mention");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(
+		discord.posted.map((post) => post.content),
+		["Hello from the channel.", "After the quiet one."],
 	);
 });
 
@@ -426,14 +467,19 @@ function generalSession(): Promise<SessionId> {
 	});
 }
 
+/** Session `session`'s main conversation, as the owner reads and writes it. */
+async function mainFeed(session: SessionId, ctx: Ctx<PiRoamPrincipal>) {
+	const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
+	const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
+	const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
+	const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
+	return ctx.get(AgentConversation, { session, conversation: main });
+}
+
 /** The texts of the inputs of `session`'s main conversation, oldest first. */
 function inputsOf(session: SessionId): Promise<string[]> {
 	return asOwner(async (ctx) => {
-		const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
-		const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
-		const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
-		const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
-		const feed = await ctx.get(AgentConversation, { session, conversation: main });
+		const feed = await mainFeed(session, ctx);
 		const view = (await until(
 			withTicks(feed, "read")!.view,
 			(now) => now !== null,

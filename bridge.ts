@@ -724,12 +724,17 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			return saved;
 		};
 
-		/** Posts `text` to channel `channel` of `run`'s bot, after what was posted there before. */
-		const post = (run: Running, channel: string, text: string) =>
+		/**
+		 * Posts what run end `end` says to channel `channel` of `run`'s bot, after what was posted there before; a quiet
+		 * end posts nothing, its "typing…" stopped all the same.
+		 */
+		const post = (run: Running, channel: string, end: RunEnded) =>
 			run.link.turn(`post:${channel}`, async () => {
 				run.link.stopTyping(channel);
 				const replyTo = run.mentions.get(channel);
 				run.mentions.delete(channel);
+				const text = textOf(end);
+				if (text === undefined) return;
 				try {
 					await run.link.rest.post(channel, text, replyTo);
 				} catch (error) {
@@ -742,7 +747,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			const channel = bySession.get(session);
 			const run = channel === undefined ? undefined : links.value.get(channel.bot);
 			if (channel === undefined || run === undefined) return;
-			if (report.main) return void post(run, channel.channel, textOf(report.end));
+			if (report.main) return void post(run, channel.channel, report.end);
 			const thread = threadOfAgent(report.subagent ?? "");
 			if (thread === undefined) return;
 			const key = { bot: channel.bot, thread };
@@ -753,14 +758,14 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				// Its subagent at work: a conversation other than the one kept is one the main agent started for it since.
 				if (row.conversation !== report.conversation)
 					await self.tx(async (tx) => tx.update(threads, key, { conversation: report.conversation }), ctx);
-				return void post(run, thread, textOf(report.end));
+				return void post(run, thread, report.end);
 			}
 			// The answer to the bridge's request: it names the subagent's conversation; the queued messages go there.
 			await self.tx(async (tx) => tx.update(threads, key, { conversation: report.conversation }), ctx);
 			run.awaiting.delete(thread);
 			const queued = run.pending.get(thread) ?? [];
 			run.pending.delete(thread);
-			if (report.end.kind === "failed") void post(run, thread, textOf(report.end));
+			if (report.end.kind === "failed") void post(run, thread, report.end);
 			if (queued.length === 0) return run.link.stopTyping(thread);
 			// After this call: the worker reporting waits for nothing of it.
 			void run.link
@@ -1020,10 +1025,16 @@ function statusOf(status: GatewayStatus): BotStatus {
 	}
 }
 
-/** What a run's end posts: its answer, or why there is none. */
-function textOf(end: RunEnded): string {
-	if (end.kind === "answer") return end.text;
-	return `⚠️ No answer (${end.reason}${end.detail === "" ? "" : `: ${end.detail}`})`;
+/** What a run's end posts: its answer, why there is none, or nothing (a quiet one). */
+function textOf(end: RunEnded): string | undefined {
+	switch (end.kind) {
+		case "answer":
+			return end.text;
+		case "quiet":
+			return undefined;
+		case "failed":
+			return `⚠️ No answer (${end.reason}${end.detail === "" ? "" : `: ${end.detail}`})`;
+	}
 }
 
 /**

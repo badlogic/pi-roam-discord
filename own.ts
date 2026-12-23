@@ -30,11 +30,13 @@ export const Bridge = obj({ channel: str({ max: 200 }), guild: str({ max: 200 })
 export type Bridge = Static<typeof Bridge>;
 
 /**
- * How a run of a bridged session's conversation ended, as its worker reports it: its final answer's words, or why it
- * failed (Durable's `runFailure` reason and detail).
+ * How a run of a bridged session's conversation ended, as its worker reports it: its final answer's words, nothing to
+ * post (`quiet`: an empty answer or exactly `NO_REPLY`; its "typing…" stops), or why it failed (Durable's `runFailure`
+ * reason and detail).
  */
 export const RunEnded = union([
 	obj({ kind: lit("answer"), text: str() }),
+	obj({ kind: lit("quiet") }),
 	obj({ kind: lit("failed"), reason: str({ max: 100 }), detail: str({ max: 2000 }) }),
 ]);
 
@@ -58,7 +60,7 @@ export type RunReport = Static<typeof RunReport>;
  * conversation and of its threads' subagents (the server posts the answers to Discord).
  */
 export const DiscordRelay = discordPlugin.remote("relay", {
-	version: 1,
+	version: 2,
 	params: { session: SessionId },
 	hostAddress: () => Server(),
 	admission: obj({}),

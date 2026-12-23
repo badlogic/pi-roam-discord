@@ -2,7 +2,7 @@
 // it tells the main agent and the threads' subagents how they are bridged (a prompt section), and reports each run's
 // end of those conversations to the server (`DiscordRelay`), which posts the answers to Discord. A run that only
 // answered people writing in Pi, or only the bridge's own request to start a thread's subagent, is not reported: its
-// answer stays in Pi. In any other session it does nothing but hold the relay, which answers `null` there.
+// answer stays in Pi. An answer that is empty or exactly `NO_REPLY` is reported as quiet: nothing is posted. In any other session it does nothing but hold the relay, which answers `null` there.
 
 import { type Context, contribute, defineFacet, type Reference, until } from "@earendil-works/pi-roam/v1";
 import { conversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
@@ -139,8 +139,16 @@ async function reportOf(end: RunEnd, api: RunEndApi, context: Context): Promise<
 	}
 	if (!(await forDiscord(api, end.first, end.last, context))) return undefined;
 	const text = answerText(await api.entry(end.answer, context));
-	return text === "" ? undefined : { kind: "answer", text };
+	return text === "" || text === NO_REPLY ? { kind: "quiet" } : { kind: "answer", text };
 }
+
+/** The whole answer of a run with nothing worth posting (a scheduled check with nothing new). */
+const NO_REPLY = "NO_REPLY";
+
+/** What the agents are told of `NO_REPLY`. */
+const NO_REPLY_TEXT =
+	`When there is nothing worth posting (a scheduled check with nothing new), answer with exactly ${NO_REPLY}: ` +
+	"nothing is posted.";
 
 /**
  * Whether the run from entry `first` to `last` answers anyone but people writing in Pi and the bridge's own requests:
@@ -188,7 +196,8 @@ function mainText({ channel, guild }: Bridge): string {
 		"one `Name (<@id>): text` paragraph each (write <@id> to mention someone), its last one the message that mentions " +
 		"you; attachments are saved on your machine, their paths given. Your final answer of each run is posted to the " +
 		"channel as the reply, unless the run only answered people writing in Pi: write Discord Markdown (no tables, no " +
-		`HTML); a long answer is split into messages of 2000 characters. To send a file, call ${SEND_FILE_NAME}. ` +
+		`HTML); a long answer is split into messages of 2000 characters. ${NO_REPLY_TEXT} ` +
+		`To send a file, call ${SEND_FILE_NAME}. ` +
 		"Each thread of the channel has a subagent of its own, named " +
 		"discord-<thread id>, which the Discord plugin talks to directly: never message those subagents or repeat their " +
 		`answers. When "${BRIDGE_NAME}" asks you to start or wake one, do exactly what it says and nothing else.`
@@ -204,4 +213,5 @@ const THREAD_TEXT =
 	"there: an input from the Discord plugin is what was written in the thread since you were last mentioned, oldest " +
 	"first, one `Name (<@id>): text` paragraph each, its last one the message that mentions you; attachments are saved " +
 	"on your machine, their paths given. Your final answer to each is posted to the thread as the reply: write Discord " +
-	`Markdown (no tables, no HTML); a long answer is split into messages of 2000 characters. To send a file, call ${SEND_FILE_NAME}.`;
+	`Markdown (no tables, no HTML); a long answer is split into messages of 2000 characters. ${NO_REPLY_TEXT} To send a ` +
+	`file, call ${SEND_FILE_NAME}.`;

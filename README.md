@@ -61,7 +61,9 @@ application** keeps everything.
 - **Answers:** the final answer of each run is posted as a reply to the mention, split into Discord's 2000 characters
   (code blocks closed and reopened across messages), pinging only the users the agent writes as `<@id>`. "Typing…"
   shows while the agent works. A run that ends without an answer posts why; a run that only answered people writing
-  in the session in Pi stays in Pi.
+  in the session in Pi stays in Pi. An answer that is exactly `NO_REPLY` (the agents are told to give it when there is
+  nothing worth posting, such as a scheduled check with nothing new) posts nothing, as an empty one, and stops
+  "typing…".
 - **Threads:** at a thread's first mention the bridge asks the channel's main agent (as "Discord bridge") to start a
   subagent named `discord-<thread id>`, forked off the main conversation as it was before that request (it knows the
   channel's talk, with the main agent's model and tools). Its first batch is the channel's messages after the channel's
