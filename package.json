@@ -1,6 +1,15 @@
 {
 	"name": "badlogic-discord",
 	"version": "0.1.0",
+	"description": "A Discord bot bridged into Pi: each channel it is enabled for gets a session of its own, each thread there a subagent of that session.",
+	"keywords": [
+		"pi-roam-plugin"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/badlogic/pi-roam-discord.git"
+	},
 	"type": "module",
 	"exports": {
 		"./contract": "./contract.ts"
