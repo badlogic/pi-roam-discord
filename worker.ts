@@ -3,6 +3,8 @@
 // end of those conversations to the server (`DiscordRelay`), which posts the answers to Discord. A run that only
 // answered people writing in Pi, or only the bridge's own request to start a thread's subagent, is not reported: its
 // answer stays in Pi. An answer that is empty or exactly `NO_REPLY` is reported as quiet: nothing is posted. In any other session it does nothing but hold the relay, which answers `null` there.
+//
+// Apart from that, the Discord connector's tools (`connector-tools.ts`), where one applies.
 
 import { type Context, contribute, defineFacet, type Reference, until } from "@earendil-works/pi-roam/v1";
 import { conversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
@@ -20,6 +22,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins, SessionSettings, thingTools } from "@earendil-works/pi-roam/v1/worker/harness";
 import { serveChannelWorker } from "./channel-worker.ts";
+import { serveConnectorTools } from "./connector-tools.ts";
 import { BotKind } from "./contract.ts";
 import { BRIDGE_NAME, type Bridge, DiscordRelay, type RunEnded, threadOfAgent } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
@@ -36,6 +39,7 @@ const QUIET_FAILURES: ReadonlySet<string> = new Set(["aborted", "reset", "nothin
 
 export default defineFacet((host, self) => {
 	serveChannelWorker(host);
+	serveConnectorTools(self);
 	thingTools(self, BotKind, {
 		description: SEND_DESCRIPTION,
 		instructions: SEND_INSTRUCTIONS,

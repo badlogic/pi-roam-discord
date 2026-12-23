@@ -1,6 +1,8 @@
-// A stand-in for Discord on localhost, for the end-to-end test: its gateway (hello, identify with the one token it
+// A stand-in for Discord on localhost, for the end-to-end tests: its gateway (hello, identify with the one token it
 // takes, ready, one server with its channels, then whatever the test sends) and the REST calls the bridge makes (a
-// channel's read, a message's post, "typing…"). The test waits on what was posted through `posted`, never a sleep.
+// channel's read, a message's post, "typing…") and the connector's (the bot, its application and servers, a server's
+// channels, threads, people and search, a channel's history and archived threads). The test waits on what was posted
+// through `posted`, never a sleep; `requests` is every REST call, `refuse` has the next ones refused.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -9,6 +11,9 @@ import { snowflakeAt } from "../discord/inbound.ts";
 
 /** The application id the stand-in's READY names. */
 export const FAKE_APPLICATION = "112233445566778899";
+
+/** The first of the ids its people have (17 digits, as Discord's). */
+const FIRST_USER = 90_000_000_000_000_000n;
 
 /** A message the bridge posted: its channel and text. */
 export type Posted = {
@@ -19,12 +24,28 @@ export type Posted = {
 	readonly file?: { readonly name: string; readonly bytes: Uint8Array };
 };
 
+/** A message's post as Discord got it. */
+export type PostBody = {
+	readonly content: string;
+	readonly nonce?: string;
+	readonly enforce_nonce?: boolean;
+	readonly allowed_mentions?: unknown;
+	readonly message_reference?: { readonly message_id: string; readonly fail_if_not_exists?: boolean };
+};
+
+/** A message as the stand-in keeps it. */
+type Kept = { readonly id: string; readonly channel_id: string; readonly content?: string };
+
+/** One answer given instead of the real one, to calls whose path matches (status 0: the connection cut). */
+export type Refusal = { readonly path: RegExp; readonly status: number; readonly body: object; times: number };
+
 /** A channel as the stand-in knows it (the fields Discord sends). */
 export type FakeChannel = {
 	readonly id: string;
 	readonly type: number;
 	readonly name: string;
 	readonly parent_id?: string;
+	readonly [field: string]: unknown;
 };
 
 /** What a stand-in is made with: the token it takes, its server's id and name, its channels. */
@@ -36,6 +57,14 @@ export type FakeOptions = {
 	readonly more?: readonly FakeChannel[];
 	/** Whether the bot is in the server from the start (`join` adds it later); left out, it is. */
 	readonly joined?: boolean;
+	/** The server's active threads, its channels' archived ones, its members and roles. */
+	readonly threads?: readonly FakeChannel[];
+	readonly archived?: readonly FakeChannel[];
+	readonly members?: readonly object[];
+	readonly roles?: readonly { readonly id: string; readonly name: string }[];
+	/** The application's flags (left out: Message Content on) and whether others may add the bot (left out: they may). */
+	readonly flags?: number;
+	readonly publicBot?: boolean;
 	/**
 	 * More tokens it takes: another application's bot (in no server), or the same one's after a reset (`joined`: in the
 	 * server as the first token's bot is).
@@ -51,6 +80,11 @@ export type FakeOptions = {
 /** Discord on localhost (see the file's head). */
 export class FakeDiscord {
 	readonly posted: Posted[] = [];
+	/** The posts' bodies, in order, and every REST call as `GET /path?query`. */
+	readonly bodies: PostBody[] = [];
+	readonly requests: string[] = [];
+	/** The refusals under way. */
+	readonly refusals: Refusal[] = [];
 	/** Whether an identify is refused for the Message Content intent (close 4014), as before it is switched on. */
 	refuseIntents = false;
 	#joined: boolean;
@@ -90,6 +124,34 @@ export class FakeDiscord {
 	/** How many gateway connections are open now. */
 	get connections(): number {
 		return this.#sockets.size;
+	}
+
+	/** Answers the next `times` REST calls whose path matches with `status` and `body` instead. */
+	refuse(path: RegExp, status: number, body: object, times = 1): void {
+		this.refusals.push({ path, status, body, times });
+	}
+
+	/** A message in `channel` written at `ms` by `author`, its other fields as given; answers its id. */
+	write(channel: string, ms: number, author: string, fields: Record<string, unknown> = {}): string {
+		let id = BigInt(snowflakeAt(ms));
+		while ([...this.#history.values()].flat().some((each) => each.id === String(id))) id += 1n;
+		const message = {
+			id: String(id),
+			channel_id: channel,
+			type: 0,
+			content: "",
+			author: {
+				id: String(FIRST_USER + BigInt(author.charCodeAt(0))),
+				username: author.toLowerCase(),
+				global_name: author,
+			},
+			attachments: [],
+			embeds: [],
+			...fields,
+		};
+		this.#keep(message);
+		this.#lastId = id > this.#lastId ? id : this.#lastId;
+		return message.id;
 	}
 
 	/** Sends a dispatch to every open connection. */
@@ -147,7 +209,7 @@ export class FakeDiscord {
 	readonly #files = new Map<string, Uint8Array>();
 
 	/** Each channel's messages as written, oldest first (what its history answers). */
-	readonly #history = new Map<string, { readonly id: string; readonly channel_id: string }[]>();
+	readonly #history = new Map<string, Kept[]>();
 	#lastId = 0n;
 
 	/** A new message's id: a snowflake of now, later than every one before. */
@@ -157,8 +219,12 @@ export class FakeDiscord {
 		return String(this.#lastId);
 	}
 
-	#keep(message: { readonly id: string; readonly channel_id: string }): void {
-		this.#history.set(message.channel_id, [...(this.#history.get(message.channel_id) ?? []), message]);
+	#keep(message: Kept): void {
+		const kept = [...(this.#history.get(message.channel_id) ?? []), message];
+		this.#history.set(
+			message.channel_id,
+			kept.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1)),
+		);
 	}
 
 	/** Resolves once `done` holds for what was posted (checked at each post). */
@@ -255,13 +321,24 @@ export class FakeDiscord {
 		const tokens = [this.#options.token, ...(this.#options.others ?? []).map((each) => each.token)];
 		if (!tokens.some((token) => request.headers.authorization === `Bot ${token}`))
 			return json(401, { message: "401: Unauthorized" });
+		this.requests.push(`${request.method} ${url.pathname.slice("/api/v10".length)}${url.search}`);
+		const refusal = this.refusals.find((each) => each.times > 0 && each.path.test(url.pathname));
+		if (refusal !== undefined) {
+			refusal.times--;
+			if (refusal.status === 0) return void response.destroy();
+			return json(refusal.status, refusal.body);
+		}
+		const read = request.method === "GET" ? this.#read(url, request.headers.authorization ?? "") : undefined;
+		if (read !== undefined) return json(200, read);
 		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(url.pathname);
 		if (match === null) return json(404, { message: "Unknown route" });
 		const [, channel, what] = match;
 		if (what === undefined && request.method === "GET") {
-			const known = [...this.#options.channels, ...(this.#options.more ?? [])].find((each) => each.id === channel);
-			if (known === undefined) return json(404, { message: "Unknown Channel" });
-			return json(200, { ...known, guild_id: this.#options.guild.id });
+			const { channels, more = [], threads = [], archived = [] } = this.#options;
+			const known = [...channels, ...more, ...threads, ...archived].find((each) => each.id === channel);
+			if (known === undefined) return json(404, { message: "Unknown Channel", code: 10003 });
+			const last = this.#history.get(channel!)?.at(-1)?.id ?? null;
+			return json(200, { guild_id: this.#options.guild.id, last_message_id: last, ...known });
 		}
 		if (what === "/typing") {
 			this.typing.push(channel!);
@@ -269,13 +346,31 @@ export class FakeDiscord {
 			return;
 		}
 		if (what === "/messages" && request.method === "GET") {
+			const kept = this.#history.get(channel!) ?? [];
+			const after = url.searchParams.get("after");
+			const around = url.searchParams.get("around");
+			const most = Number(url.searchParams.get("limit") ?? "50");
+			// The ones right after an id, still the newest first.
+			if (after !== null)
+				return json(
+					200,
+					kept
+						.filter((each) => BigInt(each.id) > BigInt(after))
+						.slice(0, most)
+						.reverse(),
+				);
+			if (around !== null) {
+				const from = Math.max(0, kept.findIndex((each) => each.id === around) - Math.floor(most / 2));
+				return json(200, kept.slice(from, from + most).reverse());
+			}
 			const before = BigInt(url.searchParams.get("before") ?? String(this.#lastId + 1n));
 			const limit = Number(url.searchParams.get("limit") ?? "50");
 			const older = (this.#history.get(channel!) ?? []).filter((each) => BigInt(each.id) < before);
 			return json(200, older.reverse().slice(0, limit));
 		}
 		if (what === "/messages" && request.method === "POST") {
-			const { content, message_reference } = body as { content: string; message_reference?: { message_id: string } };
+			const { content, message_reference } = body as PostBody;
+			this.bodies.push(body as PostBody);
 			this.posted.push({
 				channel: channel!,
 				content,
@@ -296,5 +391,96 @@ export class FakeDiscord {
 			return;
 		}
 		json(405, { message: "405: Method Not Allowed" });
+	}
+
+	/** What the connector's reads of the bot, its servers and their channels, threads, people and search answer. */
+	#read(url: URL, authorization: string): unknown {
+		const { guild, channels, threads = [], archived = [], members = [], roles = [], others = [] } = this.#options;
+		const path = url.pathname.slice("/api/v10".length);
+		const query = url.searchParams;
+		const other = others.find((each) => authorization === `Bot ${each.token}`);
+		const application = other?.application ?? FAKE_APPLICATION;
+		if (path === "/users/@me")
+			return { id: application, username: "pibot", global_name: other?.name ?? "Pi Bot", bot: true };
+		if (path === "/applications/@me")
+			return { id: application, flags: this.#options.flags ?? 1 << 19, bot_public: this.#options.publicBot ?? true };
+		if (path === "/users/@me/guilds")
+			return this.#joined && (other === undefined || other.joined === true) ? [guild] : [];
+		const [, server, what] = /^\/guilds\/([^/]+)(\/.*)?$/.exec(path) ?? [];
+		if (server === guild.id)
+			switch (what) {
+				case undefined:
+					return guild;
+				case "/channels":
+					return channels;
+				case "/threads/active":
+					return { threads: threads.map((each) => this.#withLast(each)), members: [] };
+				case "/roles":
+					return roles;
+				case "/members/search": {
+					const wanted = (query.get("query") ?? "").toLowerCase();
+					return members.filter((each) => JSON.stringify(each).toLowerCase().includes(`:"${wanted}`));
+				}
+				case "/messages/search":
+					return this.#search(query);
+				default: {
+					const id = what?.startsWith("/members/") ? what.slice("/members/".length) : undefined;
+					return members.find((each) => (each as { user: { id: string } }).user.id === id);
+				}
+			}
+		const [, channel, message] = /^\/channels\/([0-9]+)\/messages\/([0-9]+)$/.exec(path) ?? [];
+		if (message !== undefined) return this.#history.get(channel!)?.find((each) => each.id === message);
+		const [, parent] = /^\/channels\/([0-9]+)\/threads\/archived\/public$/.exec(path) ?? [];
+		if (parent === undefined) return undefined;
+		const before = query.get("before");
+		const limit = Number(query.get("limit") ?? "50");
+		const stamp = (each: FakeChannel) => (each.thread_metadata as { archive_timestamp: string }).archive_timestamp;
+		const of = archived
+			.filter((each) => each.parent_id === parent && (before === null || stamp(each) < before))
+			.sort((a, b) => (stamp(a) < stamp(b) ? 1 : -1));
+		return {
+			threads: of.slice(0, limit).map((each) => this.#withLast(each)),
+			members: [],
+			has_more: of.length > limit,
+		};
+	}
+
+	/** `thread` with its last message's id and its messages' number. */
+	#withLast(thread: FakeChannel): FakeChannel {
+		const kept = this.#history.get(thread.id) ?? [];
+		return {
+			...thread,
+			guild_id: this.#options.guild.id,
+			last_message_id: kept.at(-1)?.id ?? null,
+			message_count: kept.length,
+		};
+	}
+
+	/** A search's answer: every message matching `query`, as Discord nests them. */
+	#search(query: URLSearchParams): unknown {
+		const authors = query.getAll("author_id");
+		const channels = query.getAll("channel_id");
+		const offset = Number(query.get("offset") ?? "0");
+		const limit = Number(query.get("limit") ?? "25");
+		const found = [...this.#history.values()]
+			.flat()
+			.filter(
+				(each) =>
+					(each.content ?? "").toLowerCase().includes((query.get("content") ?? "").toLowerCase()) &&
+					(authors.length === 0 || authors.includes((each as { author?: { id: string } }).author?.id ?? "")) &&
+					(channels.length === 0 || channels.includes(each.channel_id)) &&
+					BigInt(each.id) > BigInt(query.get("min_id") ?? "0") &&
+					BigInt(each.id) < BigInt(query.get("max_id") ?? String(1n << 63n)),
+			)
+			.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1));
+		if (query.get("sort_order") === "asc") found.reverse();
+		const page = found.slice(offset, offset + limit);
+		return {
+			analytics_id: "fake",
+			doing_deep_historical_index: false,
+			total_results: found.length,
+			messages: page.map((each) => [each]),
+			// As a real server answered: no `threads`, which Discord's docs name as optional.
+		};
 	}
 }

@@ -41,18 +41,7 @@ export function inbound(message: DiscordMessage, channelName: (id: string) => st
 	const author = message.author;
 	if (author === undefined || author.bot === true) return undefined;
 	if (!PEOPLE_TYPES.has(message.type ?? 0)) return undefined;
-	const names = new Map(
-		(message.mentions ?? []).map((user) => [user.id, user.member?.nick ?? user.global_name ?? user.username]),
-	);
-	const content = (message.content ?? "")
-		.replace(/<@!?([0-9]+)>/g, (whole, id: string) => {
-			const name = names.get(id);
-			return name === undefined ? whole : `@${name}`;
-		})
-		.replace(/<#([0-9]+)>/g, (whole, id: string) => {
-			const name = channelName(id);
-			return name === undefined ? whole : `#${name}`;
-		});
+	const content = named(message, channelName);
 	const extras = [
 		...(message.attachments ?? []).map((file) => `[attachment: ${file.filename} ${file.url}]`),
 		...(message.sticker_items ?? []).map((sticker) => `[sticker: ${sticker.name}]`),
@@ -65,6 +54,25 @@ export function inbound(message: DiscordMessage, channelName: (id: string) => st
 		author: message.member?.nick ?? author.global_name ?? author.username,
 		text,
 	};
+}
+
+/** `message`'s words with its user and channel mentions written as names, where they are known. */
+export function named(
+	message: Pick<DiscordMessage, "content" | "mentions">,
+	channelName: (id: string) => string | undefined,
+): string {
+	const names = new Map(
+		(message.mentions ?? []).map((user) => [user.id, user.member?.nick ?? user.global_name ?? user.username]),
+	);
+	return (message.content ?? "")
+		.replace(/<@!?([0-9]+)>/g, (whole, id: string) => {
+			const name = names.get(id);
+			return name === undefined ? whole : `@${name}`;
+		})
+		.replace(/<#([0-9]+)>/g, (whole, id: string) => {
+			const name = channelName(id);
+			return name === undefined ? whole : `#${name}`;
+		});
 }
 
 /**

@@ -7,7 +7,6 @@
 import {
 	admin,
 	arr,
-	type Brand,
 	bool,
 	type IdOf,
 	lit,
@@ -20,14 +19,13 @@ import {
 	union,
 	viewer,
 } from "@earendil-works/pi-roam/v1";
+import { ChannelId } from "./channel-id.ts";
 import { messages } from "./messages.ts";
 import { discordPlugin } from "./plugin.ts";
 
-/** A Discord channel's id (a snowflake, as Discord writes it): a text channel, a forum or a thread. */
-export type ChannelId = Brand<string, "badlogic.discord.channel">;
-
-/** A Discord channel's id as a schema (see `ChannelId`). */
-export const ChannelId = str<ChannelId>({ min: 1, max: 32, pattern: "^[0-9]+$" });
+export { ChannelId } from "./channel-id.ts";
+// The other kind of this plugin: a connector the agents search and read Discord with.
+export { ConnectorId, ConnectorKind } from "./connector-kind.ts";
 
 /**
  * How a bot's connection to Discord stands: switched off, no token yet, connecting (also between retries), connected

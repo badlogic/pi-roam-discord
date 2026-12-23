@@ -1,7 +1,8 @@
 // One bot's calls to Discord's HTTP API (v10): post a message (split into Discord's 2000 characters, pinging nobody),
-// show "typing…", read a channel. A rate limit (429) waits as long as Discord says and tries again; a server error
-// tries again after a pause; anything else is refused with Discord's words. Nothing of Pi Roam's: `fetch` and the
-// pause are handed in, so a test drives it with fakes.
+// show "typing…", read a channel; for the connector, any read (`get`) and one message exactly as given (`send`). A rate
+// limit (429) waits as long as Discord says (up to `waitMax`) and tries again; a server error tries again after a
+// pause; anything else is refused with Discord's words. Nothing of Pi Roam's: `fetch` and the pause are handed in, so a
+// test drives it with fakes.
 
 import { chunks, MESSAGE_MAX } from "./chunks.ts";
 import { type DiscordMessage, later } from "./inbound.ts";
@@ -16,6 +17,8 @@ export type RestOptions = {
 	readonly url: string;
 	readonly fetch: typeof fetch;
 	readonly sleep: (ms: number) => Promise<void>;
+	/** The longest rate limit waited out, in ms: a longer one is refused (`retryAfter` says it). Left out: any. */
+	readonly waitMax?: number;
 };
 
 /** A channel as Discord answers it (the fields the bridge reads). */
@@ -27,15 +30,33 @@ export type DiscordChannel = {
 	readonly parent_id?: string | null;
 };
 
-/** A refusal from Discord: its HTTP status and words. */
+/** A refusal from Discord: its HTTP status and words, its error code (`0`: none), and a rate limit's wait in seconds. */
 export class DiscordError extends Error {
 	readonly status: number;
+	readonly code: number;
+	readonly retryAfter: number;
 
-	constructor(status: number, message: string) {
+	constructor(status: number, message: string, code = 0, retryAfter = 0) {
 		super(`discord: ${status} ${message}`);
 		this.status = status;
+		this.code = code;
+		this.retryAfter = retryAfter;
 	}
 }
+
+/** One message as `send` posts it: whom it may ping is said id by id, nobody else is. */
+export type OutgoingMessage = {
+	readonly content: string;
+	/** At most 25 characters: a second message with it within a few minutes is the first one again. */
+	readonly nonce: string;
+	readonly allowed_mentions: {
+		readonly parse: readonly "everyone"[];
+		readonly users: readonly string[];
+		readonly roles: readonly string[];
+		readonly replied_user: false;
+	};
+	readonly message_reference?: { readonly message_id: string; readonly fail_if_not_exists: true };
+};
 
 /** How often a call is tried at most (rate limits and server errors). */
 const TRIES = 5;
@@ -98,6 +119,20 @@ export class Rest {
 		return (await this.#call("GET", `/channels/${channel}`, undefined)) as DiscordChannel;
 	}
 
+	/** What Discord answers at `path` (a trust boundary: its caller reads the fields it names). */
+	get(path: string, query?: URLSearchParams): Promise<unknown> {
+		return this.#call("GET", query === undefined || query.size === 0 ? path : `${path}?${query}`, undefined);
+	}
+
+	/** Posts `message` to channel `channel` as it is, once (its nonce); answers its id. */
+	async send(channel: string, message: OutgoingMessage): Promise<string> {
+		const answer = (await this.#call("POST", `/channels/${channel}/messages`, {
+			...message,
+			enforce_nonce: true,
+		})) as { id: string };
+		return answer.id;
+	}
+
 	async #call(method: string, path: string, body: unknown): Promise<unknown> {
 		for (let attempt = 1; ; attempt++) {
 			const response = await this.#options.fetch(`${this.#options.url}${path}`, {
@@ -111,9 +146,14 @@ export class Rest {
 			});
 			if (response.status === 204) return {};
 			// Trust boundary: Discord's JSON, read for the fields named.
-			const answer = (await response.json().catch(() => ({}))) as { message?: string; retry_after?: number };
+			const answer = (await response.json().catch(() => ({}))) as {
+				message?: string;
+				code?: number;
+				retry_after?: number;
+			};
 			if (response.ok) return answer;
-			if (attempt < TRIES && response.status === 429) {
+			const { waitMax = Number.POSITIVE_INFINITY } = this.#options;
+			if (attempt < TRIES && response.status === 429 && (answer.retry_after ?? 1) * 1000 <= waitMax) {
 				await this.#options.sleep(Math.ceil((answer.retry_after ?? 1) * 1000));
 				continue;
 			}
@@ -121,7 +161,12 @@ export class Rest {
 				await this.#options.sleep(1000 * attempt);
 				continue;
 			}
-			throw new DiscordError(response.status, answer.message ?? response.statusText);
+			throw new DiscordError(
+				response.status,
+				answer.message ?? response.statusText,
+				answer.code,
+				answer.retry_after,
+			);
 		}
 	}
 }

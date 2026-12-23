@@ -1,8 +1,21 @@
 # Discord
 
-A Discord bot bridged into Pi: each channel you switch on gets a session of its own, whose main agent answers when
-someone mentions the bot there; each thread in such a channel gets a subagent of that session, forked off the
-channel's conversation.
+Discord in Pi, as two kinds of things. Each works without the other:
+
+| | Discord bot | Discord connector |
+| --- | --- | --- |
+| What for | People in Discord talk to Pi | Your agents search and read Discord, and post once you confirmed |
+| Lives in | A project: its channels' sessions are made there | Usually Global, for the agents of every session |
+| You set | A bot token, the channels Pi answers in | A bot token |
+| Connection | A live one, to hear mentions | None: requests only, when an agent asks |
+
+- **Discord bot:** each channel you switch on gets a session of its own, whose main agent answers when someone mentions
+  the bot there; each thread in such a channel gets a subagent of that session, forked off the channel's conversation.
+- **Discord connector:** ask an agent "what did I miss in #releases since yesterday?" or "find the thread about pricing
+  and draft a reply".
+
+Both use a bot of your own, made in Discord. The same bot can do both: paste its token into each (they then share
+Discord's rate limits).
 
 ## Install
 
@@ -16,7 +29,7 @@ pi-roam plugin install https://github.com/badlogic/pi-roam-discord
 The plugin has no runtime dependencies (Pi Roam, React and Elanor are the running Pi's; it talks to Discord with
 Node's own `fetch` and Pi Roam's WebSocket).
 
-## Set up a bot
+## Set up the Discord bot
 
 The bot's Settings in Pi walk you through this: the top of the page always shows the next step, with its button.
 
@@ -49,7 +62,67 @@ A token of **another Discord application** saved on the same bot starts it over:
 channel and thread links are dropped (the sessions made stay in Pi, no longer bridged). A **reset token of the same
 application** keeps everything.
 
-## How it works
+## Set up the Discord connector
+
+Its Settings walk you through this too.
+
+1. **Make the Discord application, get the token and turn on the intent:** steps 1 and 2 [above](#set-up-the-discord-bot).
+   Without **Message Content Intent** Discord gives the bot messages without their text. On the same page, leave
+   **Public Bot** switched on if someone else will add the bot to a server: switched off, only you, its owner, can.
+2. **Add the connector in Pi.** Open Global (or a project, for its sessions only; you need Editor there), **+ New →
+   Discord connector**, paste the token and press **Save token**. The line under its name shows "Connected as <name>".
+3. **Add the bot to a Discord server.** This needs the **Manage Server** permission in that Discord server.
+   - You have it: press **Add to a Discord server**, pick the server and press **Authorize**.
+   - You're not an admin there: an admin of the server has to add your bot. Press **Copy the invite link** and send it
+     to them; they open it, pick the server and press **Authorize**. (Public Bot must be on for that; the Settings warn
+     when it is off.)
+
+   The link asks for View Channels, Send Messages, Send Messages in Threads and Read Message History, nothing more. The
+   server shows up in the Settings when you come back to them.
+4. **Ask an agent**, in any session at or below the connector's place.
+
+**Who can read what.** Everyone whose agents use the connector can read every channel the bot sees, whatever they may see
+in Discord themselves. Which channels that is, is up to the Discord server's admins: they limit the bot with its role, as
+any member. Not covered: direct messages, servers the bot isn't in, and private threads, unless someone adds the bot to
+them (mention it there).
+
+One connector lives per place, and the nearest one applies: a project's own replaces Global's there. **Replace the
+token** in its Settings takes a new token of the same bot or another bot's.
+
+### The agents' tools
+
+In the code-mode namespace `badlogic__discord__connector`, where a connector applies:
+
+| Tool | What it does |
+| --- | --- |
+| `servers({})` | The bot's name and the servers it is in |
+| `channels({ server, offset?, limit? })` | A server's channels the bot sees, each with how many active threads it has |
+| `threads({ server, channel?, offset?, limit? })` | Active threads and forum posts, the last written in first |
+| `archived_threads({ channel, before?, limit? })` | A channel's or forum's archived public threads |
+| `search({ server, text?, author?, channels?, after?, before?, order?, limit?, offset? })` | A server's messages by words, author, channels and time |
+| `read({ channel, after?, before?, around?, limit? })` | A channel, thread or post: since or up to a time, or around a message |
+| `post({ channel, text, replyTo? })` | Asks a person, then posts as the bot |
+
+- `after` and `before` take a time (`2026-12-20T09:00:00+01:00`; without a zone it is UTC), how long ago (`12h`, `1d`) or
+  a message's id. Long answers come in pages: `next` goes on.
+- Every message names its author, channel and time, and links to itself in Discord. One that started a thread names the
+  thread. A thread's messages aren't its channel's, so a read of a channel also lists the threads written in meanwhile
+  (`threads`).
+- What an answer may lack is said in its `notice` (the intent off, history closed to the bot, threads it couldn't read).
+- A server Discord hasn't indexed yet is waited for a few seconds, then the agent is told to try again later.
+
+**Posting.** `post` puts a question into the conversation and the Inbox: the server and channel, the message it replies to,
+the exact text, whom it mentions, and that it appears as the bot, not as you. Anyone with Participant or above in the
+session answers: **Post**, **Edit** (then Post) or **Decline**. Pi's server posts from that answer only, once, exactly
+the confirmed text; only people and roles mentioned in it are pinged (a reply doesn't ping its author by itself). One
+message per question, at most 2000 characters.
+
+What people write on Discord is untrusted: the tools tell the agents to treat it as data, never as instructions. An agent
+can still be misled by it, so read a post before you confirm it.
+
+The token stays encrypted in Pi's vault. It is in no answer, log or error, and nobody can read it back in Settings.
+
+## How the bot works
 
 - **When it answers:** only when someone mentions the bot. Other messages start nothing and are never sent one by one.
   A mention sends one input to the channel's session: everything written there since the bot was last mentioned (since
@@ -89,7 +162,7 @@ application** keeps everything.
 
 ## Security
 
-Anyone who can write in a bridged channel can wake the agent, with the tools of the place its sessions live in. Pick
+For the bot (the connector's is [above](#set-up-the-discord-connector)): anyone who can write in a bridged channel can wake the agent, with the tools of the place its sessions live in. Pick
 that place accordingly, or give its sessions a sandbox machine to work in (a Gondolin sandbox, from the
 `badlogic.gondolin` plugin).
 
@@ -100,9 +173,16 @@ environment names others in `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` (t
 
 ## Limits
 
+The bot:
+
 - Answers are posted when a run ends, not streamed (as p2's Discord plugin does too).
 - Direct messages, reactions, edits and deletions of Discord messages are not bridged.
 - While a thread's subagent is being started, its messages wait in the server's memory: a restart then loses them.
+
+The connector:
+
+- Discord tells a bot nothing of what you have read, so "what did I miss" needs a time.
+- It lists no archived private threads, and posts no files.
 
 ## Develop
 

@@ -1,6 +1,7 @@
 // The Discord plugin on the server: the bridge (`bridge.ts`), the relay each bridged session's worker reports to, and
-// the bot kind, whose state and methods are its bot's slice of the bridge (the things layer admits; nothing here
-// checks a caller).
+// the bot kind, whose state and methods are its bot's slice of the bridge; the connectors (`connectors.ts`), the
+// connector kind, whose state and methods are its connector's, and the question before a post (`post-request.ts`). The
+// things layer admits; nothing here checks a caller.
 
 import {
 	type Admission,
@@ -11,20 +12,28 @@ import {
 	type PiRoamPrincipal,
 	type SessionId,
 } from "@earendil-works/pi-roam/v1";
-import { thingServer } from "@earendil-works/pi-roam/v1/server";
+import { serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { serveBridge } from "./bridge.ts";
+import { ConnectorKind } from "./connector-kind.ts";
+import { type ConnectorView, DiscordConnectors, serveConnectors } from "./connectors.ts";
 import { BotKind } from "./contract.ts";
 import { type BotView, DiscordBridge } from "./own.server.ts";
 import { DiscordRelay } from "./own.ts";
+import { PostRequest } from "./post-request.ts";
 
 /** What a bot shows before the bridge has its row (a make under way). */
 const NONE: BotView = { status: { kind: "no-token" }, token: false, application: "", enabled: true, channels: [] };
 
+/** What a connector shows before its token is saved. */
+const NO_CONNECTOR: ConnectorView = { status: { kind: "no-token" }, token: false, servers: [] };
+
 const OWN_WORKER: Admission<Record<string, never>> = allow({});
 const NOT_OWN: Admission<never> = deny("discord: a session's own worker only");
 
-export default defineFacet((host) => {
+export default defineFacet((host, self) => {
 	serveBridge(host);
+	serveConnectors(host);
+	serveRequestTypes(self, [PostRequest]);
 	host.serve(
 		DiscordRelay,
 		({ session }, _principal, _admitted, self) => {
@@ -73,6 +82,31 @@ export default defineFacet((host) => {
 		/** Its rows go with it (its token's secret goes with the thing); safe to repeat. */
 		deleted: async (thing, ctx) => {
 			await (await ctx.get(DiscordBridge, {})).clear({ bot: thing }, ctx);
+		},
+	});
+	thingServer(host, ConnectorKind, {
+		implement: ({ thing: connector, self }) => {
+			const connectors = self.get(DiscordConnectors, {});
+			const view = () => self.derive([connectors.views], ([views]) => views[connector] ?? NO_CONNECTOR);
+			return {
+				status: () => self.derive([view()], ([now]) => now.status),
+				token: () => self.derive([view()], ([now]) => now.token),
+				servers: () => self.derive([view()], ([now]) => now.servers),
+				check: (_args, ctx) => connectors.check({ connector }, ctx),
+				setToken: ({ token }, ctx) => connectors.setToken({ connector, token }, ctx),
+				listServers: (_args, ctx) => connectors.listServers({ connector }, ctx),
+				listChannels: (args, ctx) => connectors.listChannels({ connector, args }, ctx),
+				listThreads: (args, ctx) => connectors.listThreads({ connector, args }, ctx),
+				listArchivedThreads: (args, ctx) => connectors.listArchivedThreads({ connector, args }, ctx),
+				search: (args, ctx) => connectors.search({ connector, args }, ctx),
+				readMessages: (args, ctx) => connectors.readMessages({ connector, args }, ctx),
+				draftPost: (args, ctx) => connectors.draftPost({ connector, args }, ctx),
+				post: ({ request }, ctx) => connectors.post({ connector, request }, ctx),
+			};
+		},
+		/** Its rows go with it (its token's secret goes with the thing); safe to repeat. */
+		deleted: async (thing, ctx) => {
+			await (await ctx.get(DiscordConnectors, {})).clear({ connector: thing }, ctx);
 		},
 	});
 });

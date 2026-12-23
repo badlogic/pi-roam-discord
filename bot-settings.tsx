@@ -7,7 +7,7 @@
 // Bot · in 2 servers"), a failure in plain words with its fix as a link. A token typed goes to the server once, on
 // Save, and is never shown again.
 
-import { Button, ButtonLink, Card, Heading, Input, Link, List, Stack, Text } from "@earendil-works/elanor-react";
+import { Button, Card, Heading, Link, List, Stack, Text } from "@earendil-works/elanor-react";
 import {
 	ActionRow,
 	ErrorLine,
@@ -23,8 +23,9 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ReactNode, useState } from "react";
 import type { BotChannel, BotKind, BotStatus } from "./contract.ts";
-import { botPageUrl, inviteUrl, isSnowflake, PORTAL_URL } from "./discord/invite.ts";
+import { botPageUrl, inviteUrl, isSnowflake } from "./discord/invite.ts";
 import { messages } from "./messages.ts";
+import { BotSteps, Out, TokenForm } from "./setup-steps.tsx";
 
 /** What the Settings part reads (its registration's `read`, `web.tsx`). */
 export const SETTINGS_READ = ["status", "token", "application", "enabled", "channels"] as const;
@@ -38,31 +39,6 @@ type T = ReturnType<typeof useBotMessages>["t"];
 /** `useMessages` for this plugin's catalog (named for its type). */
 function useBotMessages() {
 	return useMessages(messages);
-}
-
-/** A link opening in a new tab, as a button. */
-function Out({
-	href,
-	data,
-	children,
-	primary,
-}: {
-	href: string;
-	data: string;
-	children: ReactNode;
-	primary?: boolean;
-}) {
-	return (
-		<ButtonLink
-			data-discord-action={data}
-			hierarchy={primary === true ? "primary" : "secondary"}
-			href={href}
-			rel="noopener noreferrer"
-			target="_blank"
-		>
-			{children}
-		</ButtonLink>
-	);
 }
 
 /** The servers the bot is in, as its channels name them. */
@@ -99,32 +75,7 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 			: 0;
 	const invite = isSnowflake(application) ? inviteUrl(application) : undefined;
 	/** The token's field and Save, in a card. */
-	const tokenForm = (
-		<Stack direction="row" gap="xSmall" wrap="wrap">
-			<Input
-				aria-label={t("tokenPlaceholder")}
-				autoComplete="off"
-				data-discord-token-field=""
-				onChange={(event) => setTyped(event.currentTarget.value)}
-				onKeyDown={(event) => {
-					if (event.key === "Enter") save();
-				}}
-				placeholder={t("tokenPlaceholder")}
-				style={{ minWidth: "22em" }}
-				type="password"
-				value={typed}
-			/>
-			<Button
-				data-discord-save-token=""
-				disabled={typed.trim() === ""}
-				hierarchy="primary"
-				onClick={save}
-				pending={action.pending}
-			>
-				{t("saveToken")}
-			</Button>
-		</Stack>
-	);
+	const tokenForm = <TokenForm onChange={setTyped} onSave={save} pending={action.pending} value={typed} />;
 	const next = edit === undefined ? undefined : nextStep();
 	function nextStep(): { readonly step: string; readonly title: string; readonly body: ReactNode } | undefined {
 		if (edit === undefined) return undefined;
@@ -135,25 +86,7 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 				body: (
 					<>
 						<Text>{t("setupIntro")}</Text>
-						<List.Root render={<ol />}>
-							<List.Item>
-								<Stack align="start" gap="xSmall">
-									<Text>{t("setupStep1")}</Text>
-									<Out data="portal" href={PORTAL_URL}>
-										{t("openPortal")}
-									</Out>
-								</Stack>
-							</List.Item>
-							<List.Item>
-								<Text>{t("setupStep2")}</Text>
-							</List.Item>
-							<List.Item>
-								<Stack gap="xSmall">
-									<Text>{t("setupStep3")}</Text>
-									{tokenForm}
-								</Stack>
-							</List.Item>
-						</List.Root>
+						<BotSteps>{tokenForm}</BotSteps>
 					</>
 				),
 			};
