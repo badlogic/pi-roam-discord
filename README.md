@@ -52,7 +52,8 @@ The bot's Settings in Pi walk you through this: the top of the page always shows
 
    ![Add the bot to a Discord server](docs/3-invite.png)
 
-5. **Switch on the channels to bridge.** Each gets a session named `#channel` in this place at its first mention.
+5. **Switch on the channels to bridge.** Each gets a session named `#channel` at its first mention, in a project named
+   after its Discord server, made below this place.
 
    ![Switch on the channels](docs/4-channels.png)
 
@@ -157,8 +158,13 @@ The token stays encrypted in Pi's vault. It is in no answer, log or error, and n
   each channel's and thread's last one delivers, with every message before it, as if it had just arrived.
 - **Bots:** another bot may wake this one, at most 3 runs in a row per channel or thread; the next one gets one notice
   ("Not answering more bots here until a person writes"), until a person writes there.
-- **Sessions:** made in the workspace the bot was made in, for the person who made the bot (Admin of them), named
-  `#channel`. An archived or removed channel session is replaced at the next mention.
+- **Projects:** each Discord server with a channel switched on gets a project of its own, named after it, below the place
+  the bot was made in. It has an Agent to agent thing of its own, so the agents of one server's channels can message each
+  other, never those of another server or of the rest of Pi (switch tools off there for less). It starts with a copy of
+  the session defaults (machine, folder, model) of the bot's place: change them in the project from then on. Rename or
+  move it as you like; one archived or removed is made anew when a channel of its server needs a new session.
+- **Sessions:** made in their server's project, for the person who made the bot (Admin of them), named `#channel`. An
+  archived or removed channel session is replaced at the next mention. A session moved elsewhere stays the channel's.
 
 ## Security
 

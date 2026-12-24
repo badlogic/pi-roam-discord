@@ -1,9 +1,9 @@
 // The bridge on the server (`DiscordBridge`, one per Pi): the bots' rows, one live link to Discord per bot switched on
 // with a token, and the way of each message.
 //
-// - A message in a channel switched on goes to that channel's session (made in the bot's workspace for the bot's maker
-//   at the channel's first message, made anew when it was archived or removed) as the plugin's input, authored by the
-//   writer's name; its main agent's answers come back through the session's worker (`DiscordRelay`) and are posted.
+// - A message in a channel switched on goes to that channel's session (made in the project of the channel's Discord
+//   server for the bot's maker at the channel's first message, made anew when it was archived or removed) as the
+//   plugin's input, authored by the writer's name; its main agent's answers come back through the session's worker (`DiscordRelay`) and are posted.
 // - A message in a thread of such a channel goes to the thread's subagent of that session. Server code can't start a
 //   subagent (the subagent tools are the agents' own), so at a thread's first message the bridge asks the main agent,
 //   as "Discord bridge", to spawn one named `discord-<thread>`, forked from its conversation as it was before that
@@ -11,6 +11,9 @@
 //   Its first answer (a "ready") names its conversation: the bridge keeps it on the thread's row, posts nothing of it,
 //   and sends the thread's messages queued meanwhile. A request with no answer within `SETUP_RETRY_MS` is asked again
 //   at the thread's next message.
+// - Each Discord server a channel is switched on in has a project of its own below the bot's workspace
+//   (`server-project.ts`), an agent network of its own. It is found by the server's id, so it may be renamed or moved; one
+//   archived or removed is made anew at the next session made for the server. Sessions already made stay where they are.
 // - Work for one channel and its threads is taken one at a time, so a channel's first messages make one session and
 //   reach it in order.
 //
@@ -38,6 +41,7 @@ import {
 	reportWarning,
 	type SessionId,
 	SessionId as SessionIdSchema,
+	type Source,
 	sessionOf,
 	str,
 	type Tx,
@@ -71,6 +75,7 @@ import {
 	threadOfAgent,
 } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
+import { makeServerProject } from "./server-project.ts";
 
 /** How many bots the bridge reads at most (one Pi has a few). */
 const BOTS_MAX = 500;
@@ -125,6 +130,13 @@ const Apps = discordPlugin.table("apps", {
 	version: 1,
 	columns: { bot: BotId, application: str() },
 	key: ["bot"],
+});
+
+/** One row per Discord server a bot has a project for: that project. */
+const Servers = discordPlugin.table("servers", {
+	version: 1,
+	columns: { bot: BotId, guild: str(), workspace: WorkspaceId },
+	key: ["bot", "guild"],
 });
 
 /**
@@ -184,10 +196,11 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const threads = self.table(Threads);
 		const apps = self.table(Apps);
 		const cursors = self.table(Cursors);
+		const servers = self.table(Servers);
 		/**
 		 * Bot `bot`'s rows taken for application `application` in `tx`: one of another application (or of none recorded,
-		 * rows from before the application was kept) drops its channels and threads (their sessions stay in Pi, no longer
-		 * bridged), the same one keeps them (a reset token). Answers whether it dropped them.
+		 * rows from before the application was kept) drops its channels, threads and servers (their sessions and projects
+		 * stay in Pi, no longer bridged), the same one keeps them (a reset token). Answers whether it dropped them.
 		 */
 		const adopt = async (tx: Tx, bot: BotId, application: string): Promise<boolean> => {
 			const now = await tx.get(apps, { bot });
@@ -195,6 +208,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			tx.deleteWhere(channels, (row) => eq(row.bot, bot));
 			tx.deleteWhere(threads, (row) => eq(row.bot, bot));
 			tx.deleteWhere(cursors, (row) => eq(row.bot, bot));
+			tx.deleteWhere(servers, (row) => eq(row.bot, bot));
 			tx.put(apps, { bot, application });
 			return true;
 		};
@@ -244,29 +258,80 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		const asServer = <T>(fn: (root: Ctx<PiRoamPrincipal>) => Promise<T>, ctx: Ctx<PiRoamPrincipal>) =>
 			runtime.value.host.root(fn, ctx);
 
+		/**
+		 * The project of channel `channel`'s Discord server for bot `bot`: the one it has while it is live, else a new one
+		 * (one at a time per server: two of its channels' first messages make one). With `once`, one it had is answered as
+		 * it is, archived or removed: nothing is made anew before a session needs it.
+		 */
+		const serverProject = (
+			run: Running,
+			bot: BotId,
+			channel: KnownChannel,
+			ctx: Ctx<PiRoamPrincipal>,
+			{ once }: { readonly once: boolean },
+		): Promise<WorkspaceId> => {
+			const made = Promise.withResolvers<WorkspaceId>();
+			const guild = channel.guildId;
+			const find = () =>
+				asServer(async (root) => {
+					const [row, owner] = await self.tx(
+						async (tx) => [await tx.get(servers, { bot, guild }), await tx.get(bots, { bot })] as const,
+						root,
+					);
+					if (owner === undefined) throw invalid("args", `discord: no bot ${bot}`);
+					if (row !== undefined && (once || (await isLive(row.workspace, root)))) return row.workspace;
+					const name = channel.guild === "" ? `Discord server ${guild}` : channel.guild;
+					const parent = owner.workspace;
+					const workspace = await makeServerProject({ parent, name, by: makerOf(bot, owner.owner) }, root);
+					await self.tx(async (tx) => tx.put(servers, { bot, guild, workspace }), root);
+					return workspace;
+				}, ctx);
+			void run.link.turn(`server:${guild}`, () => find().then(made.resolve, made.reject)).catch(made.reject);
+			return made.promise;
+		};
+
+		/** Makes the project of each Discord server bot `bot` has a channel switched on in and none for yet. */
+		const serverProjects = async (bot: BotId, run: Running) => {
+			const ctx = await live;
+			const first = new Map<string, KnownChannel>();
+			for (const channel of seen.value[bot] ?? [])
+				if (byChannel.get(channelKey(bot, channel.id))?.on === true && !first.has(channel.guildId))
+					first.set(channel.guildId, channel);
+			for (const channel of first.values()) {
+				if (links.value.get(bot) !== run) return;
+				await serverProject(run, bot, channel, ctx, { once: true }).catch((error: unknown) =>
+					reportError(`discord: the project of server ${channel.guild}`, error, ctx),
+				);
+			}
+		};
+
+		/** Whether workspace `workspace` is there and not archived. */
+		const isLive = async (workspace: WorkspaceId, root: Ctx<PiRoamPrincipal>): Promise<boolean> => {
+			const [state] = await (await root.get(Things, {})).archivedOf({ workspaces: [workspace] }, root);
+			return state !== undefined && !state.archived;
+		};
+
 		/** Channel `channel`'s session for bot `bot`: the one it has while it is live, else a new one. */
-		const sessionFor = (bot: BotId, channel: KnownChannel, ctx: Ctx<PiRoamPrincipal>): Promise<SessionId> =>
+		const sessionFor = (
+			run: Running,
+			bot: BotId,
+			channel: KnownChannel,
+			ctx: Ctx<PiRoamPrincipal>,
+		): Promise<SessionId> =>
 			asServer(async (root) => {
 				const id = channel.id as ChannelId;
-				const things = await root.get(Things, {});
 				const [row, owner] = await self.tx(
 					async (tx) => [await tx.get(channels, { bot, channel: id }), await tx.get(bots, { bot })] as const,
 					root,
 				);
 				if (owner === undefined) throw invalid("args", `discord: no bot ${bot}`);
-				if (row?.session !== undefined) {
-					const [state] = await things.archivedOf({ workspaces: [row.session] }, root);
-					if (state !== undefined && !state.archived) return row.session;
-				}
-				const by =
-					owner.owner === undefined
-						? ({ kind: "thing", thing: bot } as const)
-						: ({ kind: "person", person: owner.owner } as const);
+				if (row?.session !== undefined && (await isLive(row.session, root))) return row.session;
+				const project = await serverProject(run, bot, channel, root, { once: false });
 				const name = channel.name === "" ? `Discord ${channel.id}` : `#${channel.name}`;
 				const { workspace } = await makeWorkspace(
-					things,
+					await root.get(Things, {}),
 					SessionWorkspace,
-					{ workspace: owner.workspace, name, input: {}, by },
+					{ workspace: project, name, input: {}, by: makerOf(bot, owner.owner) },
 					root,
 				);
 				const session = sessionOf(workspace);
@@ -340,7 +405,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 				// Delivered already (a catch-up, then the same mention again from a resumed gateway).
 				const at = (await self.tx((tx) => tx.get(cursors, { bot, channel: where }), ctx))?.after;
 				if (at !== undefined && !later(message.id, at)) return;
-				const session = await sessionFor(bot, channel, ctx);
+				const session = await sessionFor(run, bot, channel, ctx);
 				const input = await batchOf(bot, run, place, message, mentioner.author, session, ctx);
 				// Before it is sent: a quick answer finds what it replies to.
 				run.mentions.set(where, message.id);
@@ -839,7 +904,9 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 								}
 							},
 							channels: (list) => {
-								if (links.value.get(bot) === run) seen.set({ ...seen.value, [bot]: list });
+								if (links.value.get(bot) !== run) return;
+								seen.set({ ...seen.value, [bot]: list });
+								void serverProjects(bot, run);
 							},
 							message: (message) =>
 								void onMessage(bot, run, message).catch(async (error: unknown) =>
@@ -874,6 +941,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			bySession = new Map(
 				rows.flatMap((row) => (row.on && row.session !== undefined ? [[row.session, row] as const] : [])),
 			);
+			for (const [bot, run] of links.value) void serverProjects(bot, run);
 		});
 
 		// Secrets of a bot other than its token now (a save cancelled half-way) go at the start.
@@ -963,6 +1031,7 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 					tx.deleteWhere(channels, (row) => eq(row.bot, bot));
 					tx.deleteWhere(threads, (row) => eq(row.bot, bot));
 					tx.deleteWhere(cursors, (row) => eq(row.bot, bot));
+					tx.deleteWhere(servers, (row) => eq(row.bot, bot));
 					tx.delete(apps, { bot });
 					return null;
 				}, ctx),
@@ -998,6 +1067,11 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			},
 		};
 	});
+}
+
+/** Who makes bot `bot`'s sessions and projects: the person who made it, else the bot. */
+function makerOf(bot: BotId, owner: PersonId | undefined): Source {
+	return owner === undefined ? { kind: "thing", thing: bot } : { kind: "person", person: owner };
 }
 
 /** Where an attachment went: its path on the session's machine, or why it isn't there. */

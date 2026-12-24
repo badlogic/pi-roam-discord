@@ -63,7 +63,7 @@ export const messages = discordPlugin.messages({
 		// The next step: channels to switch on.
 		channelsTitle: "Switch on the channels the bot should answer in",
 		channelsBody:
-			"The bot answers everyone who writes in a channel you switch on. Each such channel gets a session of its own in this place, where you can follow the conversation; each thread in it gets a subagent of that session.",
+			"The bot answers everyone who writes in a channel you switch on. Each such channel gets a session of its own, where you can follow the conversation, in a project for its Discord server below this place; each thread in it gets a subagent of that session.",
 		readyTitle: "All set",
 		readyBody: (channels: string) =>
 			`The bot answers in ${channels}. Write something there to try it: once it answered, the channel's row below opens its session.`,
@@ -183,7 +183,7 @@ export const messages = discordPlugin.messages({
 			"Noch keinen eigenen Server? Drücke in Discord unten in der Serverliste auf +, um einen anzulegen.",
 		channelsTitle: "Schalte die Kanäle ein, in denen der Bot antworten soll",
 		channelsBody:
-			"Der Bot antwortet allen, die in einem eingeschalteten Kanal schreiben. Jeder solche Kanal bekommt eine eigene Sitzung an diesem Ort, in der du das Gespräch verfolgen kannst; jeder Thread darin einen Subagenten dieser Sitzung.",
+			"Der Bot antwortet allen, die in einem eingeschalteten Kanal schreiben. Jeder solche Kanal bekommt eine eigene Sitzung, in der du das Gespräch verfolgen kannst, in einem Projekt für seinen Discord-Server unter diesem Ort; jeder Thread darin einen Subagenten dieser Sitzung.",
 		readyTitle: "Fertig",
 		readyBody: (channels: string) =>
 			`Der Bot antwortet in ${channels}. Schreib dort etwas, um es auszuprobieren: Sobald er geantwortet hat, öffnet die Zeile des Kanals unten seine Sitzung.`,

@@ -10,6 +10,12 @@
 - An answer of exactly `NO_REPLY` (or an empty one) posts nothing and stops "typing…"; the agents are told to give it
   when there is nothing worth posting (a scheduled check with nothing new).
 
+### Changed
+
+- A bot keeps the sessions of each Discord server in a project of its own, made below the bot's place when the server's
+  first channel is switched on, with an Agent to agent thing of its own: agents of one server's channels can message
+  each other, never those of another server or of the rest of Pi. Sessions made before stay where they are.
+
 ## [0.1.0]
 
 ### Added

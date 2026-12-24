@@ -3,8 +3,8 @@
 // channel makes the channel's session and its main agent's answer is posted back, and a message in a thread of it has
 // the main agent spawn the thread's subagent, whose answers are posted to the thread (the subagent's "ready" and the
 // main agent's "ok" stay in Pi). Also: a channel switched off and a bot's message are ignored, people writing in Pi get
-// their answers in Pi only, a run answering exactly NO_REPLY posts nothing, an archived channel session is replaced, a
-// refused token shows, the switch disconnects.
+// their answers in Pi only, a run answering exactly NO_REPLY posts nothing, an archived channel session is replaced, each
+// Discord server's sessions are in a project of its own, a refused token shows, the switch disconnects.
 // One server per case: each case's world is its own.
 
 import assert from "node:assert/strict";
@@ -27,9 +27,11 @@ import {
 	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { MessagesKind } from "@earendil-works/pi-roam/v1/agent-to-agent";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
 import type { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
-import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import { makeThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, AgentKind, SessionControl, SessionDefaultsKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	callAnswer,
@@ -45,7 +47,7 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { type BotId, BotKind, type ChannelId } from "../contract.ts";
-import { DiscordRelay } from "../own.ts";
+import { DiscordRelay, DiscordWorker } from "../own.ts";
 import { FAKE_APPLICATION, FakeDiscord } from "./fake-discord.ts";
 import { BoxKind } from "./plugins/box/contract.ts";
 
@@ -115,22 +117,28 @@ async function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promis
 	return (await t.client(owner, context)).root(fn, context);
 }
 
-/** Has new sessions in Pi start on a faux model answering with `script`: Pi's session defaults name it. */
-async function startSessionsOn(script: readonly string[], name?: string): Promise<void> {
+/** The session defaults living at `workspace` (Pi's, a project's own). */
+async function defaultsAt(workspace: WorkspaceId) {
+	return t.host.root(async (ctx) => {
+		const things = await ctx.get(ThingsList, { workspace, kind: SessionDefaultsKind.name, from: "" });
+		const own = (each: { readonly from: WorkspaceId | null }) => each.from === null;
+		const list = await until(things.list, ({ rows }) => rows.some(own), within("the session defaults", ctx));
+		return idOf(SessionDefaultsKind, list.rows.find(own)!)!;
+	}, context);
+}
+
+/** Has new sessions in `at` (Pi) start on a faux model answering with `script`: its session defaults name it. */
+async function startSessionsOn(script: readonly string[], name?: string, at: WorkspaceId = pi): Promise<void> {
 	const provider = await testModelProvider(
 		t,
 		{ workspace: pi, by: owner, script, ...(name === undefined ? {} : { name }) },
 		context,
 	);
-	const defaults = await until(
-		(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
-		(id) => id !== "",
-		within("Pi's session defaults", context),
-	);
+	const defaults = await defaultsAt(at);
 	await asOwner(async (ctx) => {
 		const ref = await ctx.get(SessionDefaultsKind.contract, {
-			workspace: pi,
-			thing: ids.thing(defaults, SessionDefaultsKind),
+			workspace: at,
+			thing: defaults,
 		});
 		await withTicks(ref, "edit")!.setFields(
 			{ model: { provider, model: ids.model("faux-1"), thinking: "off" } },
@@ -323,7 +331,8 @@ it("posts the answer to another plugin's input to the channel, as no reply", asy
 
 it("posts nothing for another plugin's input whose run answers exactly NO_REPLY", async () => {
 	// The channel's session starts on a model of this case's script: its second answer is the scheduled run's.
-	await startSessionsOn(["Hello from the channel.", "NO_REPLY", "After the quiet one."], "Quiet");
+	const project = await eventually(async () => (await projects())[0]);
+	await startSessionsOn(["Hello from the channel.", "NO_REPLY", "After the quiet one."], "Quiet", project.workspace);
 	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	const session = await generalSession();
@@ -367,7 +376,11 @@ it("starts a new session for a channel whose session was archived", async () => 
 				.session!;
 		});
 	const first = await sessionNow();
-	await (await thingsStore(t.host, context)).setArchived({ parent: pi, workspace: first, archived: true }, context);
+	const project = await parentOf(first);
+	await (await thingsStore(t.host, context)).setArchived(
+		{ parent: project, workspace: first, archived: true },
+		context,
+	);
 	discord.message(GENERAL, "Ann", "Anyone home?", "mention");
 	await discord.until((posted) => posted.length > 1);
 	// The new session's first answer: the script's first.
@@ -375,7 +388,66 @@ it("starts a new session for a channel whose session was archived", async () => 
 		discord.posted.map((post) => post.content),
 		["Hello from the channel.", "Hello from the channel."],
 	);
-	assert.notEqual(await sessionNow(), first);
+	const second = await sessionNow();
+	assert.notEqual(second, first);
+	// In the same project: its server's.
+	assert.equal(await parentOf(second), project);
+});
+
+it("keeps each Discord server's sessions in a project of its own, an agent network of its own", async () => {
+	// A second server the bot is in, with a channel switched on.
+	discord.dispatch("GUILD_CREATE", { id: "g2", name: "Second", channels: [{ id: "200", type: 0, name: "far" }] });
+	await onBot(async (ref, ctx) => {
+		await until(ref.channels!, (list) => list.length === 3, within("the second server's channel", ctx));
+		await withTicks(ref, "edit")!.switchChannel({ channel: "200" as ChannelId, on: true }, ctx);
+		await withTicks(ref, "edit")!.switchChannel({ channel: RANDOM as ChannelId, on: true }, ctx);
+	});
+	// Both channels of the first server at once: they make one project.
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	discord.message(RANDOM, "Bob", "Hi too!", "mention");
+	discord.message("200", "Cid", "Hello there!", "mention");
+	await discord.until((posted) => posted.length > 2);
+	const [general, random, far] = await onBot(async (ref, ctx) => {
+		const list = await until(
+			ref.channels!,
+			(now) => now.every((channel) => channel.session !== null),
+			within("the sessions", ctx),
+		);
+		return [GENERAL, RANDOM, "200"].map((id) => list.find((channel) => channel.channel === id)!.session!);
+	});
+	const first = await parentOf(general!);
+	const second = await parentOf(far!);
+	assert.equal(await parentOf(random!), first);
+	assert.notEqual(first, second);
+	// One project a server, below the bot's place: none made twice.
+	assert.deepEqual(
+		new Map((await projects()).map((row) => [row.workspace, row.name])),
+		new Map([
+			[first, "Test server"],
+			[second, "Second"],
+		]),
+	);
+	// Each has an Agent to agent thing of its own, the nearest at its sessions.
+	const networks = await Promise.all([general!, random!, far!, pi].map(networkOf));
+	assert.equal(networks[0], networks[1]);
+	assert.equal(new Set(networks).size, 3);
+	// New sessions start as the bot's place says: here each in a scratch folder of its own.
+	const folders = await Promise.all([general!, random!].map(folderOf));
+	assert.ok(folders[0]!.endsWith(general!), folders[0]);
+	assert.ok(folders[1]!.endsWith(random!), folders[1]);
+});
+
+it("makes a server's project when its first channel is switched on, and anew once it was archived", async () => {
+	// Before any message: #general is on already.
+	const first = await eventually(async () => (await projects())[0]);
+	assert.equal(first.name, "Test server");
+	const store = await thingsStore(t.host, context);
+	await store.setArchived({ parent: pi, workspace: first.workspace, archived: true }, context);
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const now = await parentOf(await generalSession());
+	assert.notEqual(now, first.workspace);
+	assert.equal((await store.workspace(now, context))?.name, "Test server");
 });
 
 /** The bot's reference, as the owner holds it, for `fn`. */
@@ -656,16 +728,13 @@ it("writes attachments through the connection of the session's machine, whatever
 				).thing,
 			context,
 		);
-		// New sessions in Pi work in the box's folder.
-		const defaults = await until(
-			(await t.host.get(OneThing, { kind: SessionDefaultsKind.name }, context)).thing,
-			(id) => id !== "",
-			within("Pi's session defaults", context),
-		);
+		// New sessions in the server's project work in the box's folder.
+		const { workspace: project } = await eventually(async () => (await projects())[0]);
+		const defaults = await defaultsAt(project);
 		await asOwner(async (ctx) => {
 			const ref = await ctx.get(SessionDefaultsKind.contract, {
-				workspace: pi,
-				thing: ids.thing(defaults, SessionDefaultsKind),
+				workspace: project,
+				thing: defaults,
 			});
 			await withTicks(ref, "edit")!.setFields(
 				{ location: { kind: "folder", location: { machine: box as unknown as MachineId, folder: root } } },
@@ -724,4 +793,44 @@ function answers(view: ConversationView | null): string[] {
 /** What was posted, by channel and words. */
 function contents(): { channel: string; content: string }[] {
 	return discord.posted.map(({ channel, content }) => ({ channel, content }));
+}
+
+/** The place right above workspace `workspace`. */
+async function parentOf(workspace: WorkspaceId): Promise<WorkspaceId> {
+	const row = await (await thingsStore(t.host, context)).workspace(workspace, context);
+	return row!.path.at(-2)!;
+}
+
+/** The projects right below the bot's place. */
+async function projects(): Promise<{ workspace: WorkspaceId; name: string }[]> {
+	const rows = await (await thingsStore(t.host, context)).children(pi, context);
+	return rows.filter((row) => row.kind === Project.name).map(({ workspace, name }) => ({ workspace, name }));
+}
+
+/** The Agent to agent thing in effect at `workspace`: the nearest one. */
+async function networkOf(workspace: WorkspaceId): Promise<string> {
+	return t.host.root(async (ctx) => {
+		const things = await ctx.get(ThingsList, { workspace, kind: MessagesKind.name, from: "" });
+		const listed = await until(things.list, (list) => list.rows.length > 0, within("a network", ctx));
+		return idOf(MessagesKind, listed.rows.findLast((row) => !row.hidden)!)!;
+	}, context);
+}
+
+/** The folder session `session`'s main conversation works in. */
+async function folderOf(session: SessionId): Promise<string> {
+	return t.host.root(
+		async (ctx) => (await (await ctx.get(DiscordWorker, { session })).location({}, ctx))!.folder,
+		context,
+	);
+}
+
+/** What `read` answers once it is there. */
+async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
+	const until = Date.now() + 20_000;
+	for (;;) {
+		const value = await read();
+		if (value !== undefined) return value;
+		if (Date.now() > until) throw new Error("it never came");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
 }
