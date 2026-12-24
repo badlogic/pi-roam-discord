@@ -5,12 +5,13 @@ Discord in Pi, as two kinds of things. Each works without the other:
 | | Discord bot | Discord connector |
 | --- | --- | --- |
 | What for | People in Discord talk to Pi | Your agents search and read Discord, and post once you confirmed |
-| Lives in | A project: its channels' sessions are made there | Usually Global, for the agents of every session |
+| Lives in | Any place: each Discord server gets a project of its own below it, with its channels' sessions | Usually Global, for the agents of every session |
 | You set | A bot token, the channels Pi answers in | A bot token |
 | Connection | A live one, to hear mentions | None: requests only, when an agent asks |
 
 - **Discord bot:** each channel you switch on gets a session of its own, whose main agent answers when someone mentions
   the bot there; each thread in such a channel gets a subagent of that session, forked off the channel's conversation.
+  The sessions of one Discord server live together in a project of its own.
 - **Discord connector:** ask an agent "what did I miss in #releases since yesterday?" or "find the thread about pricing
   and draft a reply".
 
@@ -39,8 +40,8 @@ The bot's Settings in Pi walk you through this: the top of the page always shows
    (Discord shows it only once). On the same page, under **Privileged Gateway Intents**, switch on **Message Content
    Intent** and press **Save Changes**. Without it Discord refuses the connection; the bot's Settings then show "Turn
    on Message Content Intent" with a button to this page, and the bot connects by itself once it is on.
-3. **Add the bot in Pi.** Open the place the channels' sessions should live in (a project is best: its folder, machine
-   and session defaults are theirs; you need Admin there), **+ New → Discord bot**, paste the token and press **Save
+3. **Add the bot in Pi.** Open the place the Discord servers' projects should be made in (they start with its session
+   defaults: machine, folder and model; you need Admin there), **+ New → Discord bot**, paste the token and press **Save
    token**. The status line under its name shows "Connected as <name>".
 
    ![Set up your Discord bot](docs/1-setup.png)
@@ -168,8 +169,9 @@ The token stays encrypted in Pi's vault. It is in no answer, log or error, and n
 
 ## Security
 
-For the bot (the connector's is [above](#set-up-the-discord-connector)): anyone who can write in a bridged channel can wake the agent, with the tools of the place its sessions live in. Pick
-that place accordingly, or give its sessions a sandbox machine to work in (a Gondolin sandbox, from the
+For the bot (the connector's is [above](#set-up-the-discord-connector)): anyone who can
+write in a bridged channel can wake the agent, with the tools of its Discord server's project and of the places above it.
+Pick the bot's place accordingly, or give the project's sessions a sandbox machine to work in (a Gondolin sandbox, from the
 `badlogic.gondolin` plugin).
 
 ## Configuration
@@ -181,7 +183,7 @@ environment names others in `PI_DISCORD_GATEWAY_URL` and `PI_DISCORD_API_URL` (t
 
 The bot:
 
-- Answers are posted when a run ends, not streamed (as p2's Discord plugin does too).
+- Answers are posted when a run ends, not streamed.
 - Direct messages, reactions, edits and deletions of Discord messages are not bridged.
 - While a thread's subagent is being started, its messages wait in the server's memory: a restart then loses them.
 
