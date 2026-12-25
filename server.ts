@@ -1,5 +1,6 @@
 // The Discord plugin on the server: the bridge (`bridge.ts`), the relay each bridged session's worker reports to, and
-// the bot kind, whose state and methods are its bot's slice of the bridge; the connectors (`connectors.ts`), the
+// the bot kind, whose state and methods are its bot's slice of the bridge, and the Discord bot tools a new one brings its
+// place (`bot-tools.ts`); the connectors (`connectors.ts`), the
 // connector kind, whose state and methods are its connector's, and the question before a post (`post-request.ts`). The
 // things layer admits; nothing here checks a caller.
 
@@ -12,13 +13,17 @@ import {
 	type PiRoamPrincipal,
 	type SessionId,
 } from "@earendil-works/pi-roam/v1";
+import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
 import { serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
+import { bringBotTools } from "./bot-tools.ts";
 import { serveBridge } from "./bridge.ts";
 import { ConnectorKind } from "./connector-kind.ts";
 import { type ConnectorView, DiscordConnectors, serveConnectors } from "./connectors.ts";
-import { BotKind } from "./contract.ts";
+import { BOT_SWITCHES, BotKind, BotToolsKind } from "./contract.ts";
 import { type BotView, DiscordBridge } from "./own.server.ts";
 import { DiscordRelay } from "./own.ts";
+import { discordPlugin } from "./plugin.ts";
 import { PostRequest } from "./post-request.ts";
 
 /** What a bot shows before the bridge has its row (a make under way). */
@@ -30,7 +35,11 @@ const NO_CONNECTOR: ConnectorView = { status: { kind: "no-token" }, token: false
 const OWN_WORKER: Admission<Record<string, never>> = allow({});
 const NOT_OWN: Admission<never> = deny("discord: a session's own worker only");
 
+/** The switches off, per Discord bot tools thing. */
+const BotSwitches = discordPlugin.thingValue(BotToolsKind, "bot-tools-switches", switchesValue(BOT_SWITCHES));
+
 export default defineFacet((host, self) => {
+	serveToolSwitches(host, BotToolsKind, BOT_SWITCHES, BotSwitches);
 	serveBridge(host);
 	serveConnectors(host);
 	serveRequestTypes(self, [PostRequest]);
@@ -79,6 +88,8 @@ export default defineFacet((host, self) => {
 			const owner = by.kind === "person" ? { owner: by.person } : {};
 			await (await ctx.get(DiscordBridge, {})).made({ bot: thing, workspace, ...owner }, ctx);
 		},
+		/** Its place gets Discord bot tools of its own. */
+		made: ({ workspace, by }, ctx) => bringBotTools({ workspace, by }, ctx),
 		/** Its rows go with it (its token's secret goes with the thing); safe to repeat. */
 		deleted: async (thing, ctx) => {
 			await (await ctx.get(DiscordBridge, {})).clear({ bot: thing }, ctx);

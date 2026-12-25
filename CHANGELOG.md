@@ -9,9 +9,16 @@
   servers and the invite link, to open or to copy for a server's admin, and replace the token.
 - An answer of exactly `NO_REPLY` (or an empty one) posts nothing and stops "typing…"; the agents are told to give it
   when there is nothing worth posting (a scheduled check with nothing new).
+- Discord bot tools: the agents' `send_file` comes from a set, as Pi Roam's own tools do. A place switches it off or takes
+  it out (Settings → Things → Agent tools). A new bot brings its place a set of its own, so it works in a closed place
+  too.
 
 ### Changed
 
+- Needs Pi Roam 1.13. The tool's name stays. A bot already there in a closed place (Inherit things off) sends no files
+  until somebody makes Discord bot tools in that place or lets Global's in; it answers as before.
+- An agent disables, moves or deletes a bot or a connector only as Admin. People notice nothing.
+- The bridged agents are told of `send_file` only while they have it.
 - A bot keeps the sessions of each Discord server in a project of its own, made below the bot's place when the server's
   first channel is switched on, with an Agent to agent thing of its own: agents of one server's channels can message
   each other, never those of another server or of the rest of Pi. Sessions made before stay where they are.

@@ -1,6 +1,6 @@
 // The Discord plugin's texts people read: its ticks' labels, its kinds' titles, the bot's Settings part (the next step's
 // card, the channels, the bot's own rows) and its status line; the connector's Settings part and status line; and the
-// question before a post.
+// question before a post; the Discord bot tools' switches.
 
 import { discordPlugin } from "./plugin.ts";
 
@@ -114,6 +114,12 @@ export const messages = discordPlugin.messages({
 		connectorReadyTitle: "Ready",
 		connectorReadyBody: "Ask an agent here or below, for example: “What did I miss in #general since yesterday?”",
 		servers: "Servers",
+		// The Discord bot tools' Settings (`switchesPage`).
+		botToolsTitle: "Discord bot tools",
+		botToolsNote: "Agents in a Discord channel's session answer there. This is what they can do beyond that.",
+		botToolsHidden: "Disabled here: agents here and below can't send files to Discord. The bot still answers.",
+		toolSendFile: "Send files to Discord",
+		toolSendFileLine: "To the channel or thread they answer in.",
 		// The question before a post.
 		postTitle: "Post to Discord",
 		postWhere: (channel: string, server: string) => `Post to #${channel} in ${server}?`,
@@ -233,6 +239,12 @@ export const messages = discordPlugin.messages({
 		connectorReadyBody:
 			"Frag einen Agenten hier oder darunter, zum Beispiel: „Was habe ich seit gestern in #general verpasst?“",
 		servers: "Server",
+		botToolsTitle: "Discord-Bot-Werkzeuge",
+		botToolsNote: "Agenten in der Sitzung eines Discord-Kanals antworten dort. Das hier können sie darüber hinaus.",
+		botToolsHidden:
+			"Hier deaktiviert: Agenten hier und darunter können keine Dateien an Discord senden. Der Bot antwortet weiter.",
+		toolSendFile: "Dateien an Discord senden",
+		toolSendFileLine: "An den Kanal oder Thread, in dem sie antworten.",
 		postTitle: "Auf Discord schreiben",
 		postWhere: (channel: string, server: string) => `In #${channel} auf ${server} schreiben?`,
 		postThread: (thread: string, channel: string, server: string) =>

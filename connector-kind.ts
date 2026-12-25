@@ -9,6 +9,7 @@
 // it see, and so does everyone whose agents use it. Data only: every facet imports it.
 
 import {
+	admin,
 	arr,
 	bool,
 	described,
@@ -277,6 +278,8 @@ export const ConnectorKind = discordPlugin.thing("connector", {
 	version: 1,
 	// A credential comes with it: a person makes one, as they make an MCP server.
 	make: { atLeast: editor, for: "people" },
+	// Agents make none: they disable, move or delete one only as Admin, people as Editor.
+	placeAtLeast: { people: editor, agents: admin },
 	override: true,
 	state: { status: ConnectorStatus, token: bool(), servers: arr(ConnectorServer) },
 	methods: {

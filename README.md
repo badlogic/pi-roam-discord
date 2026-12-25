@@ -20,7 +20,7 @@ Discord's rate limits).
 
 ## Install
 
-Into a running Pi: **Add plugin** on the Plugins page with this repository's address
+Needs Pi Roam 1.13 or newer. Into a running Pi: **Add plugin** on the Plugins page with this repository's address
 (`https://github.com/badlogic/pi-roam-discord`), or from a terminal on the Pi's machine:
 
 ```sh
@@ -154,7 +154,13 @@ The token stays encrypted in Pi's vault. It is in no answer, log or error, and n
   larger ones are given as their addresses.
 - **Files out:** the agents' `badlogic__discord__bot__send_file({ path, message? })` posts a file from their machine,
   with an optional message, to the channel (the main agent) or their thread (a thread's subagent), within the server's
-  upload limit (10 MiB, 50 or 100 MiB on boosted servers).
+  upload limit (10 MiB, 50 or 100 MiB on boosted servers). The tool comes from a set, **Discord bot tools**
+  (`badlogic.discord.bot-tools`; Settings → Things → Agent tools): one at Global, and a new bot brings its place one of its
+  own, switched as the one in effect there but "Agents in here can change this" off, so its sessions have the tool also
+  where the place is closed (Inherit things off).
+  Switch it off, or delete the place's own to follow the one above again. A bot added before the plugin had the set has
+  none of its own: in a closed place its agents send no files until somebody makes one there (**+ New** in the place's
+  Settings) or lets Global's in. Answering in Discord never depends on it.
 - **Catch-up:** when the bot connects (Pi starting, a new token, a reconnect after an outage), the newest mention after
   each channel's and thread's last one delivers, with every message before it, as if it had just arrived.
 - **Bots:** another bot may wake this one, at most 3 runs in a row per channel or thread; the next one gets one notice
