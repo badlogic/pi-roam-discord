@@ -47,9 +47,13 @@ The bot's Settings in Pi walk you through this: the top of the page always shows
    ![Set up your Discord bot](docs/1-setup.png)
 
 4. **Add the bot to a Discord server.** Press **Add the bot to a Discord server** in its Settings: Discord opens with
-   the invite link (the bot's application id filled in, the permissions View Channels, Send Messages, Send Messages in
-   Threads and Read Message History). Pick the server (you need **Manage Server** there; a server you made yourself
-   always works) and press **Authorize**. Its channels show up in the Settings within seconds.
+   the invite link (the bot's application id filled in, the permissions View Channels, Send Messages, Create Public
+   Threads, Send Messages in Threads and Read Message History). Pick the server (you need **Manage Server** there; a
+   server you made yourself always works) and press **Authorize**. Its channels show up in the Settings within seconds.
+
+   A bot added before it asked for **Create Public Threads** needs that permission to answer in new threads, unless the
+   server gives it to everyone: open the invite link again, or switch it on for the bot's role in the Discord server's
+   settings. Without it the bot answers in the channel and says why.
 
    ![Add the bot to a Discord server](docs/3-invite.png)
 
@@ -139,12 +143,18 @@ The token stays encrypted in Pi's vault. It is in no answer, log or error, and n
   in the session in Pi stays in Pi. An answer that is exactly `NO_REPLY` (the agents are told to give it when there is
   nothing worth posting, such as a scheduled check with nothing new) posts nothing, as an empty one, and stops
   "typing…".
+- **Answers in a new thread:** the channel's agent answers short exchanges in the channel itself, and starts a thread on
+  the mention when the question is long and involved, its answer long or technical, or somebody asks for one. It does so
+  with a first line `THREAD: <title>` in its answer, which is never posted (the title is cut to Discord's 100
+  characters); the whole answer goes to the thread, or to the one the message has already. The next mention in that
+  thread is its own subagent's (below). An answer to no mention (a scheduled run) stays in the channel. When Discord
+  refuses the thread, the answer is posted in the channel as usual, with a small last line saying why.
 - **Threads:** at a thread's first mention the bridge asks the channel's main agent (as "Discord bridge") to start a
   subagent named `discord-<thread id>`, forked off the main conversation as it was before that request (it knows the
   channel's talk, with the main agent's model and tools). Its first batch is the channel's messages after the channel's
-  last mention up to the thread's creation, then the thread's messages; after that, the thread's messages since its
-  last mention. Its answers go to the thread. (A plugin's server code can't start a subagent itself, hence the
-  request.)
+  last mention up to the thread's creation (the message it was started on included), then the thread's messages; after
+  that, the thread's messages since its last mention. Its answers go to the thread. (A plugin's server code can't start
+  a subagent itself, hence the request.)
 - **Commands:** a mention whose remaining text is exactly `stop`, `status` or `compact` (any case, an optional leading
   `/`: `@Pi /stop`) runs at once on the channel's main conversation, or in a thread on its subagent, and answers as a
   reply: `stop` stops the run, `status` says whether it works and what is queued, `compact` compacts the context.
@@ -153,11 +163,11 @@ The token stays encrypted in Pi's vault. It is in no answer, log or error, and n
   uploads folder of the machine the agent works on, their paths in the input (an image is read with the `read` tool);
   larger ones are given as their addresses.
 - **Files out:** the agents' `badlogic__discord__bot__send_file({ path, message? })` posts a file from their machine,
-  with an optional message, to the channel (the main agent) or their thread (a thread's subagent), within the server's
-  upload limit (10 MiB, 50 or 100 MiB on boosted servers). The tool comes from a set, **Discord bot tools**
-  (`badlogic.discord.bot-tools`; Settings → Things → Agent tools): one at Global, and a new bot brings its place one of its
-  own, switched as the one in effect there but "Agents in here can change this" off, so its sessions have the tool also
-  where the place is closed (Inherit things off).
+  with an optional message, to the channel (the main agent, also when its answer goes to a new thread) or their thread
+  (a thread's subagent), within the server's upload limit (10 MiB, 50 or 100 MiB on boosted servers). The tool comes
+  from a set, **Discord bot tools** (`badlogic.discord.bot-tools`; Settings → Things → Agent tools): one at Global, and
+  a new bot brings its place one of its own, switched as the one in effect there but "Agents in here can change this"
+  off, so its sessions have the tool also where the place is closed (Inherit things off).
   Switch it off, or delete the place's own to follow the one above again. A bot added before the plugin had the set has
   none of its own: in a closed place its agents send no files until somebody makes one there (**+ New** in the place's
   Settings) or lets Global's in. Answering in Discord never depends on it.

@@ -9,6 +9,10 @@
   servers and the invite link, to open or to copy for a server's admin, and replace the token.
 - An answer of exactly `NO_REPLY` (or an empty one) posts nothing and stops "typing…"; the agents are told to give it
   when there is nothing worth posting (a scheduled check with nothing new).
+- The bot answers in a new thread on the message that mentioned it when the question is long and involved, the answer
+  long or technical, or somebody asks for a thread; short exchanges stay in the channel. Follow-ups in the thread go to
+  its own subagent. The bot's invite link asks for Create Public Threads too: a bot already in a server needs it there
+  (README, "Set up the Discord bot"), else it answers in the channel and says why. The connector's link stays as it was.
 - Discord bot tools: the agents' `send_file` comes from a set, as Pi Roam's own tools do. A place switches it off or takes
   it out (Settings → Things → Agent tools). A new bot brings its place a set of its own, so it works in a closed place
   too.
@@ -22,6 +26,10 @@
 - A bot keeps the sessions of each Discord server in a project of its own, made below the bot's place when the server's
   first channel is switched on, with an Agent to agent thing of its own: agents of one server's channels can message
   each other, never those of another server or of the rest of Pi. Sessions made before stay where they are.
+
+### Fixed
+
+- A thread started on a message that didn't mention the bot: its subagent now gets that message with the first mention.
 
 ## [0.1.0]
 

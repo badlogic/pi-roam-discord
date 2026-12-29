@@ -3,7 +3,9 @@
 //
 // - A message in a channel switched on goes to that channel's session (made in the project of the channel's Discord
 //   server for the bot's maker at the channel's first message, made anew when it was archived or removed) as the
-//   plugin's input, authored by the writer's name; its main agent's answers come back through the session's worker (`DiscordRelay`) and are posted.
+//   plugin's input, authored by the writer's name; its main agent's answers come back through the session's worker
+//   (`DiscordRelay`) and are posted: as the reply to the mention, or, when the agent titled a thread, in a new thread
+//   on it. That thread is like any other from then on.
 // - A message in a thread of such a channel goes to the thread's subagent of that session. Server code can't start a
 //   subagent (the subagent tools are the agents' own), so at a thread's first message the bridge asks the main agent,
 //   as "Discord bridge", to spawn one named `discord-<thread>`, forked from its conversation as it was before that
@@ -53,12 +55,14 @@ import { MachineConnections, type MachineHost, reachMachine } from "@earendil-wo
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SAID_MAX, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { type BotChannel, BotId, type BotStatus, type ChannelId } from "./contract.ts";
+import { chunks, MESSAGE_MAX } from "./discord/chunks.ts";
 import { download, safeName } from "./discord/files.ts";
 import { GATEWAY_URL, type GatewaySocket, type GatewayStatus, GLOBAL_TIMERS } from "./discord/gateway.ts";
 import { batchLine, type DiscordMessage, type Inbound, inbound, later, snowflakeAt } from "./discord/inbound.ts";
 import { applicationOfToken, isSnowflake } from "./discord/invite.ts";
 import { type KnownChannel, Link, type Place } from "./discord/link.ts";
-import { API_URL } from "./discord/rest.ts";
+import { wordsOf } from "./discord/refusals.ts";
+import { API_URL, DiscordError } from "./discord/rest.ts";
 import { type BotView, DiscordBridge } from "./own.server.ts";
 import {
 	authorName,
@@ -596,10 +600,17 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 			const most = after === undefined && place.kind === "channel" ? FIRST_BATCH : BATCH_MAX;
 			const here = await collect(run, where.id, mention.id, after, most);
 			// A thread's first batch starts with what its channel said after the channel's cursor until the thread was made:
-			// its subagent was forked from before that.
+			// its subagent was forked from before that. The message it was started on has the thread's id and is the
+			// channel's; the mention the bot answered in a new thread is at the cursor, so the subagent has it already.
 			const first = place.kind === "thread" && after === undefined;
 			const before = first
-				? await collect(run, place.parent.id, place.thread.id, await cursorOf(place.parent.id), BATCH_MAX)
+				? await collect(
+						run,
+						place.parent.id,
+						String(BigInt(place.thread.id) + 1n),
+						await cursorOf(place.parent.id),
+						BATCH_MAX,
+					)
 				: { messages: [], cut: false };
 			// Commands are never in a batch; nor are the bot's own messages.
 			const keep = (messages: readonly DiscordMessage[]) =>
@@ -790,17 +801,52 @@ export function serveBridge(host: FacetHost<PiRoamPrincipal>): void {
 		};
 
 		/**
-		 * Posts what run end `end` says to channel `channel` of `run`'s bot, after what was posted there before; a quiet
-		 * end posts nothing, its "typing…" stopped all the same.
+		 * Posts `text` in a new thread `title` on message `mention` of channel `channel` (the one it has already, if any).
+		 * Answers what is left for the channel when Discord refuses: the part not posted yet, and a line saying why.
+		 */
+		const postInThread = async (
+			run: Running,
+			channel: string,
+			mention: string,
+			title: string,
+			text: string,
+		): Promise<string | undefined> => {
+			const { rest } = run.link;
+			let thread: string;
+			try {
+				thread = await rest.startThread(channel, mention, title);
+			} catch (error) {
+				reportError(`discord: starting a thread in channel ${channel}`, error, await live);
+				return `${text}\n${noThread(error, "Create Public Threads")}`;
+			}
+			const left = chunks(text, MESSAGE_MAX);
+			try {
+				for (; left.length > 0; left.shift()) await rest.post(thread, left[0]!);
+				return undefined;
+			} catch (error) {
+				// No answer from Discord: the message may be in the thread, so it isn't posted again.
+				if (!(error instanceof DiscordError)) throw error;
+				reportError(`discord: posting to thread ${thread}`, error, await live);
+				return `${left.join("\n")}\n${noThread(error, "Send Messages in Threads")}`;
+			}
+		};
+
+		/**
+		 * Posts what run end `end` says to channel `channel` of `run`'s bot, after what was posted there before: as the
+		 * reply to the mention, or in a new thread on it when the answer has a title (no mention, no thread). A quiet end
+		 * posts nothing, its "typing…" stopped all the same.
 		 */
 		const post = (run: Running, channel: string, end: RunEnded) =>
 			run.link.turn(`post:${channel}`, async () => {
 				run.link.stopTyping(channel);
 				const replyTo = run.mentions.get(channel);
 				run.mentions.delete(channel);
-				const text = textOf(end);
+				let text = textOf(end);
 				if (text === undefined) return;
 				try {
+					if (end.kind === "answer" && end.thread !== undefined && replyTo !== undefined)
+						text = await postInThread(run, channel, replyTo, end.thread, text);
+					if (text === undefined) return;
 					await run.link.rest.post(channel, text, replyTo);
 				} catch (error) {
 					reportError(`discord: posting to channel ${channel}`, error, await live);
@@ -1109,6 +1155,16 @@ function textOf(end: RunEnded): string | undefined {
 		case "failed":
 			return `⚠️ No answer (${end.reason}${end.detail === "" ? "" : `: ${end.detail}`})`;
 	}
+}
+
+/** Discord's codes for a permission the bot lacks: Missing Access, Missing Permissions. */
+const LACKS_PERMISSION: ReadonlySet<number> = new Set([50001, 50013]);
+
+/** The small line under an answer that is in the channel because `error` kept it from a thread, which needs `needs`. */
+function noThread(error: unknown, needs: string): string {
+	if (!(error instanceof DiscordError)) return "-# Not in a thread: Discord didn't answer.";
+	const why = LACKS_PERMISSION.has(error.code) ? `the bot needs the permission ${needs} here` : wordsOf(error);
+	return `-# Not in a thread: ${why}.`;
 }
 
 /**

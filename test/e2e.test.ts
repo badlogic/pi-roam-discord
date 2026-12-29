@@ -3,7 +3,8 @@
 // channel makes the channel's session and its main agent's answer is posted back, and a message in a thread of it has
 // the main agent spawn the thread's subagent, whose answers are posted to the thread (the subagent's "ready" and the
 // main agent's "ok" stay in Pi). Also: a channel switched off and a bot's message are ignored, people writing in Pi get
-// their answers in Pi only, a run answering exactly NO_REPLY posts nothing, an archived channel session is replaced, each
+// their answers in Pi only, a run answering exactly NO_REPLY posts nothing, an answer with a thread's title goes to a
+// new thread on the mention (or, refused, to the channel, once), whose next mention its own subagent answers, an archived channel session is replaced, each
 // Discord server's sessions are in a project of its own, a refused token shows, the switch disconnects.
 // One server per case: each case's world is its own.
 
@@ -47,7 +48,8 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { type BotId, BotKind, type ChannelId } from "../contract.ts";
-import { DiscordRelay, DiscordWorker } from "../own.ts";
+import { snowflakeAt } from "../discord/inbound.ts";
+import { DiscordRelay, DiscordRelayV2, DiscordWorker, threadAgent } from "../own.ts";
 import { FAKE_APPLICATION, FakeDiscord } from "./fake-discord.ts";
 import { BoxKind } from "./plugins/box/contract.ts";
 
@@ -87,12 +89,12 @@ const RANDOM = "102";
  * a model of its own, so its answers are its own script's), and its "ok" (the faux model answers a conversation by how
  * many answers it has).
  */
-function mainScript(threadModel: unknown): string[] {
+function mainScript(threadModel: unknown, thread = THREAD, first = "Hello from the channel."): string[] {
 	return [
-		"Hello from the channel.",
+		first,
 		callAnswer("codemode", {
 			code:
-				'const name = "discord-300";\n' +
+				`const name = ${JSON.stringify(threadAgent(thread as ChannelId))};\n` +
 				`try { return await tools.pi__subagents__tools__spawn({ name, task: "Answer with the one word: ready", context: "fork", model: ${JSON.stringify(threadModel)}, wait: true }); }\n` +
 				'catch { return await tools.pi__subagents__tools__send({ to: name, message: "Answer with the one word: ready", wait: true }); }',
 		}),
@@ -111,6 +113,8 @@ let owner: PagePerson;
 let bot: BotId;
 let pi: WorkspaceId;
 let plugin: string;
+/** The threads' subagents' model. */
+let threadModel: unknown;
 
 /** Runs `fn` as the owner, over a link signed in as them. */
 async function asOwner<T>(fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promise<T> {
@@ -173,7 +177,7 @@ beforeEach(async () => {
 		{ workspace: pi, by: owner, script: THREAD_SCRIPT, name: "Threads" },
 		context,
 	);
-	const threadModel = { provider: threads, model: ids.model("faux-1"), thinking: "off" } as const;
+	threadModel = { provider: threads, model: ids.model("faux-1"), thinking: "off" } as const;
 	await startSessionsOn(mainScript(threadModel));
 	bot = await t.host.root(
 		async (ctx) =>
@@ -539,19 +543,32 @@ function generalSession(): Promise<SessionId> {
 	});
 }
 
-/** Session `session`'s main conversation, as the owner reads and writes it. */
-async function mainFeed(session: SessionId, ctx: Ctx<PiRoamPrincipal>) {
+/** Session `session`'s agent thing, as the owner reads it. */
+async function agentOf(session: SessionId, ctx: Ctx<PiRoamPrincipal>) {
 	const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
 	const [row] = (await until(things.list, (list) => list.rows.length > 0, within("A's row", ctx))).rows;
-	const agent = await ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
+	return ctx.get(AgentKind.contract, { workspace: session, thing: idOf(AgentKind, row!)! });
+}
+
+/** Session `session`'s main conversation, as the owner reads and writes it. */
+async function mainFeed(session: SessionId, ctx: Ctx<PiRoamPrincipal>) {
+	const agent = await agentOf(session, ctx);
 	const main = (await until(agent.main, (key) => key !== null, within("A's main", ctx)))!;
 	return ctx.get(AgentConversation, { session, conversation: main });
 }
 
-/** The texts of the inputs of `session`'s main conversation, oldest first. */
-function inputsOf(session: SessionId): Promise<string[]> {
+/** The conversation of thread `thread`'s subagent in `session`, as the owner reads it. */
+async function threadFeed(session: SessionId, thread: string, ctx: Ctx<PiRoamPrincipal>) {
+	const named = ({ name }: { readonly name: string }) => name === threadAgent(thread as ChannelId);
+	const agent = await agentOf(session, ctx);
+	const all = await until(agent.conversations, ({ rows }) => rows.some(named), within("the thread's subagent", ctx));
+	return ctx.get(AgentConversation, { session, conversation: all.rows.find(named)!.conversation });
+}
+
+/** The texts of the inputs of `session`'s main conversation, or of thread `thread`'s subagent, oldest first. */
+function inputsOf(session: SessionId, thread?: string): Promise<string[]> {
 	return asOwner(async (ctx) => {
-		const feed = await mainFeed(session, ctx);
+		const feed = await (thread === undefined ? mainFeed(session, ctx) : threadFeed(session, thread, ctx));
 		const view = (await until(
 			withTicks(feed, "read")!.view,
 			(now) => now !== null,
@@ -634,6 +651,181 @@ it("posts the answer as a reply to the mention", async () => {
 	const mention = discord.message(GENERAL, "Ann", "Hi bot!", "mention");
 	await discord.until((posted) => posted.length > 0);
 	assert.equal(discord.posted[0]!.replyTo, mention);
+});
+
+/** Has #general's session start on a model of its own answering with `script`. */
+async function generalAnswers(script: readonly string[]): Promise<void> {
+	const project = await eventually(async () => (await projects())[0]);
+	await startSessionsOn(script, "Case", project.workspace);
+}
+
+it("answers in a new thread on the mention when the answer has a title, and in the channel when it has none", async () => {
+	const long = Array.from({ length: 80 }, (_, i) => `line ${i} ${"z".repeat(40)}`).join("\n");
+	await generalAnswers([`THREAD: Why it fails\n\n${long}`, "Short."]);
+	const mention = discord.message(GENERAL, "Ann", "Why does it fail?", "mention");
+	await discord.until((posted) => posted.map((post) => post.content).join("\n").length >= long.length);
+	assert.deepEqual(
+		discord.started.map(({ id, name, parent_id }) => ({ id, name, parent_id })),
+		[{ id: mention, name: "Why it fails", parent_id: GENERAL }],
+	);
+	assert.ok(discord.posted.length > 1);
+	const inThread = discord.posted.length;
+	const next = discord.message(GENERAL, "Ann", "Thanks. Again?", "mention");
+	await discord.until((posted) => posted.length > inThread);
+	// The whole answer in the thread, a reply to nothing (its mention is the channel's), and nothing of it in the channel.
+	assert.ok(discord.posted.slice(0, inThread).every((post) => post.channel === mention && post.replyTo === undefined));
+	assert.equal(
+		discord.posted
+			.slice(0, inThread)
+			.map((post) => post.content)
+			.join("\n"),
+		long,
+	);
+	assert.deepEqual(discord.posted.slice(inThread), [{ channel: GENERAL, content: "Short.", replyTo: next }]);
+	assert.equal(discord.started.length, 1);
+});
+
+it("answers in the thread somebody started on the mention meanwhile", async () => {
+	await generalAnswers(["THREAD: Why it fails\nBecause.", "Short."]);
+	const mention = discord.nextId();
+	discord.startThread(GENERAL, mention, "Ann's thread");
+	discord.message(GENERAL, "Ann", "Why does it fail?", "mention", [], mention);
+	await discord.until((posted) => posted.length > 0);
+	discord.message(GENERAL, "Ann", "Again?", "mention");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(contents(), [
+		{ channel: mention, content: "Because." },
+		{ channel: GENERAL, content: "Short." },
+	]);
+	assert.equal(discord.started.length, 1);
+});
+
+it("answers in the channel, once and saying why, when it may not start the thread", async () => {
+	await generalAnswers(["THREAD: Why it fails\nBecause.", "Short."]);
+	discord.refuse(/\/threads$/, 403, { message: "Missing Permissions", code: 50013 });
+	const mention = discord.message(GENERAL, "Ann", "Why does it fail?", "mention");
+	await discord.until((posted) => posted.length > 0);
+	discord.message(GENERAL, "Ann", "Again?", "mention");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(discord.posted[0], {
+		channel: GENERAL,
+		content: "Because.\n-# Not in a thread: the bot needs the permission Create Public Threads here.",
+		replyTo: mention,
+	});
+	assert.equal(discord.posted[1]!.content, "Short.");
+	assert.deepEqual(discord.started, []);
+});
+
+it("answers in the channel when Discord cuts the call that starts the thread", async () => {
+	await generalAnswers(["THREAD: Why it fails\nBecause."]);
+	discord.refuse(/\/threads$/, 0, {});
+	discord.message(GENERAL, "Ann", "Why does it fail?", "mention");
+	await discord.until((posted) => posted.length > 0);
+	assert.deepEqual(contents(), [
+		{ channel: GENERAL, content: "Because.\n-# Not in a thread: Discord didn't answer." },
+	]);
+});
+
+it("answers the rest in the channel when the bot may not write on in the thread it started", async () => {
+	const long = Array.from({ length: 60 }, (_, i) => `line ${i} ${"z".repeat(40)}`).join("\n");
+	await generalAnswers([`THREAD: Why it fails\n${long}`]);
+	const mention = discord.nextId();
+	// The first message goes through, the ones after it don't.
+	const posts = new RegExp(`/channels/${mention}/messages$`);
+	discord.refuse(posts, 403, { message: "Missing Permissions", code: 50013 }, 100, 1);
+	discord.message(GENERAL, "Ann", "Why does it fail?", "mention", [], mention);
+	const note = "-# Not in a thread: the bot needs the permission Send Messages in Threads here.";
+	await discord.until((posted) => posted.some((post) => post.content.endsWith(note)));
+	assert.deepEqual(
+		discord.posted.map((post) => [post.channel, post.replyTo]),
+		[
+			[mention, undefined],
+			[GENERAL, mention],
+		],
+	);
+	assert.equal(discord.posted.map((post) => post.content).join("\n"), `${long}\n${note}`, "every line once, in order");
+});
+
+it("posts a scheduled run's answer to the channel, its title left out", async () => {
+	await generalAnswers(["Hello from the channel.", "THREAD: The news\nNothing broke."]);
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const session = await generalSession();
+	await t.host.root(
+		async (ctx) =>
+			(await ctx.get(SessionControl, { session })).send(
+				{
+					text: "Scheduled: check the news",
+					author: { kind: "plugin", plugin: pluginOf("badlogic.automation").name, name: "Schedule: news" },
+					requestId: "automation:titled",
+				},
+				ctx,
+			),
+		context,
+	);
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(discord.posted[1], { channel: GENERAL, content: "Nothing broke." });
+	assert.deepEqual(discord.started, []);
+});
+
+it("has a subagent answer the next mention in the thread it started, which knows the mention already", async () => {
+	const mention = discord.nextId();
+	await generalAnswers(mainScript(threadModel, mention, "THREAD: Why it fails\nBecause."));
+	discord.message(GENERAL, "Ann", "Why does it fail?", "mention", [], mention);
+	await discord.until((posted) => posted.length > 0);
+	discord.message(mention, "Bob", "I see it too");
+	const question = discord.message(mention, "Ann", "And how do I fix it?", "mention");
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(discord.posted, [
+		{ channel: mention, content: "Because." },
+		{ channel: mention, content: "Hello from the thread.", replyTo: question },
+	]);
+	const session = await generalSession();
+	const input = (await inputsOf(session, mention)).at(-1)!;
+	assert.ok(
+		inOrder(input, ['[Discord thread "Why it fails" in #general', "): I see it too", "): And how do I fix it?"]),
+		input,
+	);
+	// The question and the answer are in the conversation it was forked from: not a second time in its first batch.
+	for (const known of ["Why does it fail?", "Because."]) assert.equal(input.includes(known), false, input);
+	// The channel's own next mention is the main agent's, with nothing of the thread.
+	discord.message(GENERAL, "Ann", "Something else", "mention");
+	await discord.until((posted) => posted.length > 2);
+	assert.deepEqual(contents().at(-1), { channel: GENERAL, content: "Second answer." });
+	const main = (await inputsOf(session)).at(-1)!;
+	assert.ok(main.includes("): Something else"), main);
+	assert.equal(main.includes("how do I fix it"), false, main);
+});
+
+it("gives a thread's subagent the message somebody started the thread on", async () => {
+	// Known before the script is, and later than the mention that comes first.
+	const starter = snowflakeAt(Date.now() + 60_000);
+	await generalAnswers(mainScript(threadModel, starter));
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	discord.message(GENERAL, "Bob", "The build is red", undefined, [], starter);
+	discord.startThread(GENERAL, starter, "Red build");
+	discord.message(starter, "Ann", "Can you look?", "mention");
+	await discord.until((posted) => posted.length > 1);
+	const input = (await inputsOf(await generalSession(), starter)).at(-1)!;
+	assert.ok(inOrder(input, ["before the thread]", "): The build is red", "[The thread]", "): Can you look?"]), input);
+});
+
+it("posts an answer reported by a worker of before threads (an apply loads the server first)", async () => {
+	discord.message(GENERAL, "Ann", "Hi bot!", "mention");
+	await discord.until((posted) => posted.length > 0);
+	const session = await generalSession();
+	await t.host.root(
+		async (ctx) =>
+			(await ctx.get(DiscordRelayV2, { session })).ended(
+				{ conversation: "1" as ConversationKey, main: true, end: { kind: "answer", text: "From the old code." } },
+				ctx,
+			),
+		context,
+		{ principal: { kind: "worker", session } },
+	);
+	await discord.until((posted) => posted.length > 1);
+	assert.deepEqual(discord.posted[1], { channel: GENERAL, content: "From the old code." });
 });
 
 it("answers the channel commands as replies, and keeps them out of the next batch", async () => {

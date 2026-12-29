@@ -2,7 +2,9 @@
 // it tells the main agent and the threads' subagents how they are bridged (a prompt section), and reports each run's
 // end of those conversations to the server (`DiscordRelay`), which posts the answers to Discord. A run that only
 // answered people writing in Pi, or only the bridge's own request to start a thread's subagent, is not reported: its
-// answer stays in Pi. An answer that is empty or exactly `NO_REPLY` is reported as quiet: nothing is posted. In any other session it does nothing but hold the relay, which answers `null` there.
+// answer stays in Pi. An answer that is empty or exactly `NO_REPLY` is reported as quiet: nothing is posted. The main
+// agent's answer whose first line is `THREAD: <title>` is reported without that line and with the title: it is posted
+// in a new thread. In any other session it does nothing but hold the relay, which answers `null` there.
 //
 // Apart from that, the bot's tool (`send-file-tool.ts`), through the Discord bot tools in effect, and the Discord
 // connector's tools (`connector-tools.ts`), where one applies.
@@ -30,7 +32,7 @@ import {
 import { serveChannelWorker } from "./channel-worker.ts";
 import { serveConnectorTools } from "./connector-tools.ts";
 import { BOT_SWITCHES, BotToolsKind } from "./contract.ts";
-import { BRIDGE_NAME, type Bridge, DiscordRelay, type RunEnded, threadOfAgent } from "./own.ts";
+import { BRIDGE_NAME, type Bridge, DiscordRelay, type RunEnded, THREAD_TITLE_MAX, threadOfAgent } from "./own.ts";
 import { discordPlugin } from "./plugin.ts";
 import { BOTS, SEND_FILE_NAME, sendFileTool } from "./send-file-tool.ts";
 
@@ -90,7 +92,7 @@ export default defineFacet((host, self) => {
 						onRunEnd: async (end, api, context) => {
 							const role = roleOf(api.conversationId);
 							if (role === undefined || (await bridgeNow(relay, context)) === null) return;
-							const ended = await reportOf(end, api, context);
+							const ended = await reportOf(end, api, role.main, context);
 							if (ended === undefined) return;
 							await chord(
 								async (ctx) =>
@@ -144,8 +146,11 @@ async function bridgeNow(relay: Reference<typeof DiscordRelay>, context: Context
 	}
 }
 
-/** What run end `end` reports, read through `api`; `undefined`: nothing for Discord (see the file's head). */
-async function reportOf(end: RunEnd, api: RunEndApi, context: Context): Promise<RunEnded | undefined> {
+/**
+ * What run end `end` of the main conversation (`main`) or a thread's subagent reports, read through `api`; `undefined`:
+ * nothing for Discord (see the file's head).
+ */
+async function reportOf(end: RunEnd, api: RunEndApi, main: boolean, context: Context): Promise<RunEnded | undefined> {
 	if (end.kind === "unanswered") {
 		if (QUIET_FAILURES.has(end.reason)) return undefined;
 		if (end.first !== undefined && end.last !== undefined && !(await forDiscord(api, end.first, end.last, context)))
@@ -153,8 +158,37 @@ async function reportOf(end: RunEnd, api: RunEndApi, context: Context): Promise<
 		return { kind: "failed", reason: end.reason, detail: (end.detail ?? "").slice(0, 2000) };
 	}
 	if (!(await forDiscord(api, end.first, end.last, context))) return undefined;
-	const text = answerText(await api.entry(end.answer, context));
-	return text === "" || text === NO_REPLY ? { kind: "quiet" } : { kind: "answer", text };
+	return answerEnd(answerText(await api.entry(end.answer, context)), main);
+}
+
+/** The first line of an answer that goes to a new thread, before the title. */
+const THREAD_MARK = "THREAD:";
+
+/**
+ * What the final answer `text` of the main conversation (`main`) or a thread's subagent reports. A first line
+ * `THREAD: <title>` is never posted. Its title is reported only by the main conversation (Discord has no threads in
+ * threads) and with an answer below it: without a title the answer is a plain one, without an answer the title is the
+ * answer (an agent that wrote it all on that line).
+ */
+export function answerEnd(text: string, main: boolean): RunEnded {
+	let answer = text;
+	let title = "";
+	if (text.startsWith(THREAD_MARK)) {
+		const [line = "", ...below] = text.slice(THREAD_MARK.length).split("\n");
+		title = line.trim();
+		answer = below.join("\n").trim();
+		if (answer === "") [answer, title] = [title, ""];
+	}
+	if (answer === "" || answer === NO_REPLY) return { kind: "quiet" };
+	return { kind: "answer", text: answer, ...(main && title !== "" ? { thread: cutTitle(title) } : {}) };
+}
+
+/** `title` within Discord's length, no character (a surrogate pair) cut in half. */
+function cutTitle(title: string): string {
+	return title
+		.slice(0, THREAD_TITLE_MAX)
+		.replace(/[\uD800-\uDBFF]$/, "")
+		.trimEnd();
 }
 
 /** The whole answer of a run with nothing worth posting (a scheduled check with nothing new). */
@@ -164,6 +198,13 @@ const NO_REPLY = "NO_REPLY";
 const NO_REPLY_TEXT =
 	`When there is nothing worth posting (a scheduled check with nothing new), answer with exactly ${NO_REPLY}: ` +
 	"nothing is posted.";
+
+/** What the main agent is told of answering in a new thread. */
+const THREAD_TEXT =
+	"Answer short exchanges in the channel itself. When the question is long and involved, when your answer is long or " +
+	"technical, or when somebody asks for a thread, answer in a new Discord thread, started on the message that mentions " +
+	`you: make the first line of your final answer exactly \`${THREAD_MARK} <title>\` (a short title; the line is not ` +
+	"posted) and write the answer below it. What people ask in that thread later, its own subagent answers.";
 
 /**
  * Whether the run from entry `first` to `last` answers anyone but people writing in Pi and the bridge's own requests:
@@ -217,7 +258,7 @@ export function mainText({ channel, guild }: Bridge, sends: boolean): string {
 		"one `Name (<@id>): text` paragraph each (write <@id> to mention someone), its last one the message that mentions " +
 		"you; attachments are saved on your machine, their paths given. Your final answer of each run is posted to the " +
 		"channel as the reply, unless the run only answered people writing in Pi: write Discord Markdown (no tables, no " +
-		`HTML); a long answer is split into messages of 2000 characters. ${NO_REPLY_TEXT}` +
+		`HTML); a long answer is split into messages of 2000 characters. ${THREAD_TEXT} ${NO_REPLY_TEXT}` +
 		`${sends ? SEND_FILE_TEXT : ""} ` +
 		"Each thread of the channel has a subagent of its own, named " +
 		"discord-<thread id>, which the Discord plugin talks to directly: never message those subagents or repeat their " +

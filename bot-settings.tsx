@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ReactNode, useState } from "react";
 import type { BotChannel, BotKind, BotStatus } from "./contract.ts";
-import { botPageUrl, inviteUrl, isSnowflake } from "./discord/invite.ts";
+import { BOT_PERMISSIONS, botPageUrl, inviteUrl, isSnowflake } from "./discord/invite.ts";
 import { messages } from "./messages.ts";
 import { BotSteps, Out, TokenForm } from "./setup-steps.tsx";
 
@@ -73,7 +73,7 @@ export function BotSettings({ held, readOnly }: ThingSettingsProps<typeof BotKin
 		before !== undefined && before.application !== "" && application !== "" && application !== before.application
 			? before.sessions
 			: 0;
-	const invite = isSnowflake(application) ? inviteUrl(application) : undefined;
+	const invite = isSnowflake(application) ? inviteUrl(application, BOT_PERMISSIONS) : undefined;
 	/** The token's field and Save, in a card. */
 	const tokenForm = <TokenForm onChange={setTyped} onSave={save} pending={action.pending} value={typed} />;
 	const next = edit === undefined ? undefined : nextStep();

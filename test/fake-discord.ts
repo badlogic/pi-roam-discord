@@ -1,8 +1,9 @@
 // A stand-in for Discord on localhost, for the end-to-end tests: its gateway (hello, identify with the one token it
 // takes, ready, one server with its channels, then whatever the test sends) and the REST calls the bridge makes (a
-// channel's read, a message's post, "typing…") and the connector's (the bot, its application and servers, a server's
-// channels, threads, people and search, a channel's history and archived threads). The test waits on what was posted
-// through `posted`, never a sleep; `requests` is every REST call, `refuse` has the next ones refused.
+// channel's read, a message's post, a thread started on a message, "typing…") and the connector's (the bot, its
+// application and servers, a server's channels, threads, people and search, a channel's history and archived threads).
+// The test waits on what was posted through `posted`, never a sleep; `requests` is every REST call, `refuse` has the
+// next ones refused.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -36,8 +37,14 @@ export type PostBody = {
 /** A message as the stand-in keeps it. */
 type Kept = { readonly id: string; readonly channel_id: string; readonly content?: string };
 
-/** One answer given instead of the real one, to calls whose path matches (status 0: the connection cut). */
-export type Refusal = { readonly path: RegExp; readonly status: number; readonly body: object; times: number };
+/** One answer given instead of the real one, to calls whose path matches (status 0: the connection cut), after `skip`. */
+export type Refusal = {
+	readonly path: RegExp;
+	readonly status: number;
+	readonly body: object;
+	times: number;
+	skip: number;
+};
 
 /** A channel as the stand-in knows it (the fields Discord sends). */
 export type FakeChannel = {
@@ -126,9 +133,20 @@ export class FakeDiscord {
 		return this.#sockets.size;
 	}
 
-	/** Answers the next `times` REST calls whose path matches with `status` and `body` instead. */
-	refuse(path: RegExp, status: number, body: object, times = 1): void {
-		this.refusals.push({ path, status, body, times });
+	/** Answers the next `times` REST calls whose path matches with `status` and `body` instead, `skip` of them let by. */
+	refuse(path: RegExp, status: number, body: object, times = 1, skip = 0): void {
+		this.refusals.push({ path, status, body, times, skip });
+	}
+
+	/** The threads started on messages, each with its message's id. */
+	readonly started: FakeChannel[] = [];
+
+	/** Starts thread `name` on message `message` of channel `channel`, as a person or the bot does, and announces it. */
+	startThread(channel: string, message: string, name: string): FakeChannel {
+		const thread = { id: message, type: 11, name, parent_id: channel, guild_id: this.#options.guild.id };
+		this.started.push(thread);
+		this.dispatch("THREAD_CREATE", thread);
+		return thread;
 	}
 
 	/** A message in `channel` written at `ms` by `author`, its other fields as given; answers its id. */
@@ -150,7 +168,6 @@ export class FakeDiscord {
 			...fields,
 		};
 		this.#keep(message);
-		this.#lastId = id > this.#lastId ? id : this.#lastId;
 		return message.id;
 	}
 
@@ -170,17 +187,18 @@ export class FakeDiscord {
 		return { id: guild.id, name: guild.name, channels, threads: [] };
 	}
 
-	/** A message by `author` in `channel`, as Discord sends it. */
+	/** A message by `author` in `channel`, as Discord sends it; `id`: one of `nextId`'s, for a test that needs it before. */
 	message(
 		channel: string,
 		author: string,
 		content: string,
 		mention?: "mention",
 		files: readonly { readonly name: string; readonly bytes: Uint8Array }[] = [],
+		id = this.nextId(),
 	): string {
 		const bot = { id: FAKE_APPLICATION, username: "pibot", global_name: "Pi Bot", bot: true };
 		const message = {
-			id: this.#nextId(),
+			id,
 			channel_id: channel,
 			guild_id: this.#options.guild.id,
 			type: 0,
@@ -213,13 +231,15 @@ export class FakeDiscord {
 	#lastId = 0n;
 
 	/** A new message's id: a snowflake of now, later than every one before. */
-	#nextId(): string {
+	nextId(): string {
 		const now = BigInt(snowflakeAt(Date.now()));
 		this.#lastId = now > this.#lastId ? now : this.#lastId + 1n;
 		return String(this.#lastId);
 	}
 
 	#keep(message: Kept): void {
+		const id = BigInt(message.id);
+		if (id > this.#lastId) this.#lastId = id;
 		const kept = [...(this.#history.get(message.channel_id) ?? []), message];
 		this.#history.set(
 			message.channel_id,
@@ -323,19 +343,31 @@ export class FakeDiscord {
 			return json(401, { message: "401: Unauthorized" });
 		this.requests.push(`${request.method} ${url.pathname.slice("/api/v10".length)}${url.search}`);
 		const refusal = this.refusals.find((each) => each.times > 0 && each.path.test(url.pathname));
-		if (refusal !== undefined) {
+		if (refusal !== undefined && refusal.skip > 0) refusal.skip--;
+		else if (refusal !== undefined) {
 			refusal.times--;
 			if (refusal.status === 0) return void response.destroy();
 			return json(refusal.status, refusal.body);
 		}
 		const read = request.method === "GET" ? this.#read(url, request.headers.authorization ?? "") : undefined;
 		if (read !== undefined) return json(200, read);
+		const [, parent, message] =
+			/^\/api\/v10\/channels\/([0-9]+)\/messages\/([0-9]+)\/threads$/.exec(url.pathname) ?? [];
+		if (message !== undefined && request.method === "POST") {
+			if (this.#history.get(parent!)?.some((each) => each.id === message) !== true)
+				return json(404, { message: "Unknown Message", code: 10008 });
+			if (this.started.some((each) => each.id === message))
+				return json(400, { message: "A thread has already been created for this message", code: 160004 });
+			return json(201, this.startThread(parent!, message, (body as { name: string }).name));
+		}
 		const match = /^\/api\/v10\/channels\/([0-9]+)(\/messages|\/typing)?$/.exec(url.pathname);
 		if (match === null) return json(404, { message: "Unknown route" });
 		const [, channel, what] = match;
 		if (what === undefined && request.method === "GET") {
 			const { channels, more = [], threads = [], archived = [] } = this.#options;
-			const known = [...channels, ...more, ...threads, ...archived].find((each) => each.id === channel);
+			const known = [...channels, ...more, ...threads, ...archived, ...this.started].find(
+				(each) => each.id === channel,
+			);
 			if (known === undefined) return json(404, { message: "Unknown Channel", code: 10003 });
 			const last = this.#history.get(channel!)?.at(-1)?.id ?? null;
 			return json(200, { guild_id: this.#options.guild.id, last_message_id: last, ...known });
@@ -378,7 +410,7 @@ export class FakeDiscord {
 				...(file === undefined ? {} : { file }),
 			});
 			// The bot's answer is a message of the channel too.
-			const id = this.#nextId();
+			const id = this.nextId();
 			this.#keep({
 				id,
 				channel_id: channel!,

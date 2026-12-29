@@ -1,8 +1,8 @@
 // One bot's calls to Discord's HTTP API (v10): post a message (split into Discord's 2000 characters, pinging nobody),
-// show "typing…", read a channel; for the connector, any read (`get`) and one message exactly as given (`send`). A rate
-// limit (429) waits as long as Discord says (up to `waitMax`) and tries again; a server error tries again after a
-// pause; anything else is refused with Discord's words. Nothing of Pi Roam's: `fetch` and the pause are handed in, so a
-// test drives it with fakes.
+// start a thread on a message, show "typing…", read a channel; for the connector, any read (`get`) and one message
+// exactly as given (`send`). A rate limit (429) waits as long as Discord says (up to `waitMax`) and tries again; a server
+// error tries again after a pause; anything else is refused with Discord's words. Nothing of Pi Roam's: `fetch` and the
+// pause are handed in, so a test drives it with fakes.
 
 import { chunks, MESSAGE_MAX } from "./chunks.ts";
 import { type DiscordMessage, later } from "./inbound.ts";
@@ -58,6 +58,9 @@ export type OutgoingMessage = {
 	readonly message_reference?: { readonly message_id: string; readonly fail_if_not_exists: true };
 };
 
+/** Discord's code for a message that has a thread already. */
+const HAS_THREAD = 160004;
+
 /** How often a call is tried at most (rate limits and server errors). */
 const TRIES = 5;
 
@@ -87,6 +90,22 @@ export class Rest {
 			if (answer.id !== undefined) ids.push(answer.id);
 		}
 		return ids;
+	}
+
+	/**
+	 * Starts thread `name` on message `message` of channel `channel`; answers the thread's id, that of the one it has
+	 * already if there is one (a thread started on a message has the message's id).
+	 */
+	async startThread(channel: string, message: string, name: string): Promise<string> {
+		try {
+			const thread = (await this.#call("POST", `/channels/${channel}/messages/${message}/threads`, {
+				name,
+			})) as DiscordChannel;
+			return thread.id;
+		} catch (error) {
+			if (error instanceof DiscordError && error.code === HAS_THREAD) return message;
+			throw error;
+		}
 	}
 
 	/** Posts file `name` (`data`) with `text` to channel `channel`, pinging nobody; answers the message's id. */

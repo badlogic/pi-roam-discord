@@ -1,5 +1,6 @@
 // The REST client on a fake fetch: a long answer posted as several messages in order, pinging nobody, with the bot's
-// token; a rate limit waited out as Discord says; a server error tried again; a refusal thrown with Discord's words.
+// token; a rate limit waited out as Discord says; a server error tried again; a refusal thrown with Discord's words;
+// a thread started on a message, the one it has already taken.
 
 import assert from "node:assert/strict";
 import { beforeEach, it } from "node:test";
@@ -86,4 +87,35 @@ it("throws a refusal with Discord's words", async () => {
 it("posts nothing for a blank text", async () => {
 	assert.deepEqual(await rest.post("42", "  "), []);
 	assert.equal(calls.length, 0);
+});
+
+it("starts a thread on a message and answers its id", async () => {
+	answers.push(Response.json({ id: "7", type: 11, name: "Why it fails" }, { status: 201 }));
+	assert.equal(await rest.startThread("42", "7", "Why it fails"), "7");
+	assert.deepEqual(
+		calls.map(({ method, url, body }) => ({ method, url, body })),
+		[
+			{
+				method: "POST",
+				url: "https://discord.test/api/v10/channels/42/messages/7/threads",
+				body: { name: "Why it fails" },
+			},
+		],
+	);
+});
+
+it("answers the thread a message has already", async () => {
+	answers.push(
+		Response.json({ message: "A thread has already been created for this message", code: 160004 }, { status: 400 }),
+	);
+	assert.equal(await rest.startThread("42", "7", "Why it fails"), "7");
+	assert.equal(calls.length, 1);
+});
+
+it("throws when the bot may not start a thread", async () => {
+	answers.push(Response.json({ message: "Missing Permissions", code: 50013 }, { status: 403 }));
+	await assert.rejects(
+		rest.startThread("42", "7", "Why it fails"),
+		(error: unknown) => error instanceof DiscordError && error.code === 50013,
+	);
 });

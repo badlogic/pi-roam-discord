@@ -20,7 +20,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ConnectorKind } from "./connector-kind.ts";
-import { botPageUrl, inviteUrl } from "./discord/invite.ts";
+import { botPageUrl, CONNECTOR_PERMISSIONS, inviteUrl } from "./discord/invite.ts";
 import { messages } from "./messages.ts";
 import { BotSteps, Out, TokenForm } from "./setup-steps.tsx";
 
@@ -244,7 +244,7 @@ function Invite({
 	readonly publicBot: boolean;
 }) {
 	const { t } = useMessages(messages);
-	const link = inviteUrl(application);
+	const link = inviteUrl(application, CONNECTOR_PERMISSIONS);
 	return (
 		<>
 			<Stack align="center" direction="row" gap="xSmall" wrap="wrap">

@@ -19,7 +19,7 @@ const pi = ids.workspace("pi");
 const bot = ids.thing("b1", BotKind);
 const session = ids.session("s1");
 const APP = "123456789012345678";
-const INVITE = `https://discord.com/oauth2/authorize?client_id=${APP}&scope=bot&permissions=274877975552`;
+const INVITE = `https://discord.com/oauth2/authorize?client_id=${APP}&scope=bot&permissions=309237713920`;
 const BOT_PAGE = `https://discord.com/developers/applications/${APP}/bot`;
 const CONNECTED: BotStatus = { kind: "connected", user: "Pi Bot" };
 

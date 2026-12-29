@@ -59,6 +59,8 @@ export default defineFacet((host, self) => {
 		{
 			admit: ({ session }: { readonly session: SessionId }, principal: PiRoamPrincipal) =>
 				constant(principal.kind === "worker" && principal.session === session ? OWN_WORKER : NOT_OWN),
+			// A report of version 2 reads as one that names no thread.
+			accepts: { 2: { methods: { ended: { args: (report) => report } } } },
 		},
 	);
 	thingServer(host, BotKind, {
