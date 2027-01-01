@@ -1,6 +1,6 @@
 {
 	"name": "badlogic-discord",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Discord in Pi, two things: a bot that answers people in Discord (each channel a session, each thread a subagent), and a connector with which your agents search and read Discord, and post once you confirmed.",
 	"keywords": [
 		"pi-roam-plugin"

@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.2.0]
 
 ### Added
 
@@ -19,6 +19,7 @@
 
 ### Changed
 
+- Needs Pi Roam 1.11 or newer.
 - The tool's name stays. A bot already there in a closed place (Inherit things off) sends no files
   until somebody makes Discord bot tools in that place or lets Global's in; it answers as before.
 - An agent disables, moves or deletes a bot or a connector only as Admin. People notice nothing.
@@ -29,7 +30,7 @@
 
 ### Fixed
 
-- The set of the bot's tools says what it is to agents on Pi Roam 1.11 and 1.12, which list it in a line of its own.
+- Discord bot tools no longer write a line into the Pi's log for each session on Pi Roam 1.11 and 1.12.
 - A thread started on a message that didn't mention the bot: its subagent now gets that message with the first mention.
 
 ## [0.1.0]
