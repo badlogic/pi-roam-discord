@@ -20,7 +20,7 @@ Discord's rate limits).
 
 ## Install
 
-Needs Pi Roam 1.13 or newer. Into a running Pi: **Add plugin** on the Plugins page with this repository's address
+Needs Pi Roam 1.11 or newer. Into a running Pi: **Add plugin** on the Plugins page with this repository's address
 (`https://github.com/badlogic/pi-roam-discord`), or from a terminal on the Pi's machine:
 
 ```sh

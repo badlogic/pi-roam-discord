@@ -45,17 +45,24 @@ const RUN_PAGES_MAX = 50;
 /** Run failures that are nobody's news in Discord: a Stop, a reset, nothing to answer. */
 const QUIET_FAILURES: ReadonlySet<string> = new Set(["aborted", "reset", "nothing_to_answer"]);
 
+/**
+ * The set's own make, config and switch. Pi Roam up to 1.12 lists them in the set's own namespace, by `description`;
+ * later ones in `namespace`, the bot's (no line more in every request), and take `makes` too. Each reads its own fields;
+ * the later one's types refuse them together, hence the cast.
+ */
+const BOT_SET = {
+	description: "Discord bot tools: whether the agents at and below their place have the bot's tool.",
+	namespace: BOTS,
+	makes: "a bot",
+	names: BOT_SWITCHES,
+	seed: "Discord bot tools",
+} as unknown as Parameters<typeof switchesTools>[2];
+
 export default defineFacet((host, self) => {
 	serveChannelWorker(host);
 	serveConnectorTools(self);
 	switchedTools(self, BotToolsKind, [sendFileTool()], BOTS);
-	// The set's own make, config and switch, in the same namespace: no line more in every request.
-	switchesTools(self, BotToolsKind, {
-		namespace: BOTS,
-		makes: "a bot",
-		names: BOT_SWITCHES,
-		seed: "Discord bot tools",
-	});
+	switchesTools(self, BotToolsKind, BOT_SET);
 	// The extension reads registries and holds the relay: a registry is read from an object's `self`.
 	contribute(host, discordPlugin.id("relay"), (self) => {
 		const session = self.registry(WorkerRuntime).value.session;

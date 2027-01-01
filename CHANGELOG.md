@@ -19,7 +19,7 @@
 
 ### Changed
 
-- Needs Pi Roam 1.13. The tool's name stays. A bot already there in a closed place (Inherit things off) sends no files
+- The tool's name stays. A bot already there in a closed place (Inherit things off) sends no files
   until somebody makes Discord bot tools in that place or lets Global's in; it answers as before.
 - An agent disables, moves or deletes a bot or a connector only as Admin. People notice nothing.
 - The bridged agents are told of `send_file` only while they have it.
@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- The set of the bot's tools says what it is to agents on Pi Roam 1.11 and 1.12, which list it in a line of its own.
 - A thread started on a message that didn't mention the bot: its subagent now gets that message with the first mention.
 
 ## [0.1.0]
